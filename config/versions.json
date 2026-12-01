@@ -102,6 +102,13 @@
           "can_upgrade_to": [],
           "rctl_build": "v3.1.x-4",
           "rauto_branch": "master"
+        },
+        "3.1.42": {
+          "package_url": "https://rafay-airgap-controller.s3.us-west-2.amazonaws.com/3.1/rafay-airgapped-controller-v3.1-42-1.tar.gz",
+          "notes": "Latest GPU-PaaS release. No further hop defined yet.",
+          "can_upgrade_to": [],
+          "rctl_build": "v3.1.x-4",
+          "rauto_branch": "master"
         }
       }
     }
