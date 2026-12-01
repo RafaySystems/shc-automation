@@ -258,10 +258,13 @@ class PackageProfile:
     def __post_init__(self):
         if not self.url:
             raise ValueError("PackageProfile requires a non-empty url.")
-        if not self.url.endswith(".tar.gz"):
-            raise ValueError(f"Package URL '{self.url}' must end with .tar.gz")
+        # Path only -- a presigned URL (pasted from the ops
+        # ControllerPackagePresignedURL job) carries ?X-Amz-... after .tar.gz.
+        url_path = self.url.split("?", 1)[0]
+        if not url_path.endswith(".tar.gz"):
+            raise ValueError(f"Package URL '{url_path}' must end with .tar.gz")
 
-        self.name = self.url.rsplit("/", 1)[-1]
+        self.name = url_path.rsplit("/", 1)[-1]
         self.version = self._cosmetic_version_label(self.name)
 
     @staticmethod

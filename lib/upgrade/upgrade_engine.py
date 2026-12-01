@@ -109,8 +109,9 @@ class UpgradeEngine:
         # differing prefixes -- none of it matters here).
         self.src_package_url = src_package_url
         self.dst_package_url = dst_package_url
-        self.src_package = src_package_url.rsplit("/", 1)[-1]
-        self.dst_package = dst_package_url.rsplit("/", 1)[-1]
+        # split("?") drops a presigned URL's ?X-Amz-... query string.
+        self.src_package = src_package_url.split("?", 1)[0].rsplit("/", 1)[-1]
+        self.dst_package = dst_package_url.split("?", 1)[0].rsplit("/", 1)[-1]
 
         self.src_extract_dir = f"{install_dir}/{self.src_package.replace('.tar.gz', '')}"
         self.dst_extract_dir = f"{install_dir}/{self.dst_package.replace('.tar.gz', '')}"

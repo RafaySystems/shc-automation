@@ -158,8 +158,8 @@ def load_canned_patch_commands(src_package_url: str, dst_package_url: str,
     if patches_root is None:
         patches_root = str(Path(__file__).parent.parent / "config" / "hops")
 
-    key_src = normalize_version(src_version) or src_package_url.rsplit("/", 1)[-1].replace(".tar.gz", "")
-    key_dst = normalize_version(dst_version) or dst_package_url.rsplit("/", 1)[-1].replace(".tar.gz", "")
+    key_src = normalize_version(src_version) or src_package_url.split("?", 1)[0].rsplit("/", 1)[-1].replace(".tar.gz", "")
+    key_dst = normalize_version(dst_version) or dst_package_url.split("?", 1)[0].rsplit("/", 1)[-1].replace(".tar.gz", "")
     patch_file = os.path.join(patches_root, f"{key_src}__to__{key_dst}.txt")
 
     if not os.path.isfile(patch_file):

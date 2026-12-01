@@ -688,7 +688,7 @@ class TestOrgAndUser:
         console_fqdn = f"console.{star_domain}"
         ops_fqdn     = f"ops-console.{star_domain}"
 
-        tarball_name = sku_tarball_url.rsplit("/", 1)[-1]
+        tarball_name = sku_tarball_url.split("?", 1)[0].rsplit("/", 1)[-1]
         extract_dir  = tarball_name.replace(".tar.gz", "")
         work_dir     = "sky"
 

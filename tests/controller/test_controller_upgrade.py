@@ -317,7 +317,7 @@ class TestPostUpgradeHealth:
         # label; it's not used to gate anything, since there's no more
         # per-version hop lookup that could be gotten wrong.
         dst_package_url = request.config.getoption("--dst-package-url") or ""
-        dst_package_name = dst_package_url.rsplit("/", 1)[-1] if dst_package_url else ""
+        dst_package_name = dst_package_url.split("?", 1)[0].rsplit("/", 1)[-1] if dst_package_url else ""
         dst_version = _extract_version(dst_package_name)
         attach_output(extras, "--dst-package-url declared version", dst_version or "UNKNOWN")
 
