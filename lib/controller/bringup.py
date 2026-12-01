@@ -427,18 +427,10 @@ class ControllerBringup:
             time.sleep(30)
 
         if self.profile.os_type == "ubuntu24":
-            self.ssh.run("sudo apt-get -o Acquire::ForceIPv4=true update -y 2>&1", timeout=120)
-            _, rc = self.ssh.run("sudo apt-get -o Acquire::ForceIPv4=true install -y aria2 pigz 2>&1", timeout=180)
-            if rc != 0:
-                _, rc = self.ssh.run(
-                    "sudo add-apt-repository universe -y 2>&1 && "
-                    "sudo apt-get update -y 2>&1 && sudo apt-get install -y aria2 pigz 2>&1",
-                    timeout=300
-                )
-                assert rc == 0, "aria2c/pigz install failed"
+            self._apt_install_tools(self.ssh, "install_download_tools")
         else:
-            _, rc = self.ssh.run("sudo yum install -y aria2 pigz 2>&1 || sudo dnf install -y aria2 pigz 2>&1", timeout=180)
-            assert rc == 0, "aria2c/pigz install failed on RHEL"
+            out, rc = self.ssh.run("sudo yum install -y aria2 pigz 2>&1 || sudo dnf install -y aria2 pigz 2>&1", timeout=180)
+            assert rc == 0, f"aria2c/pigz install failed on RHEL:\n{out[-1500:]}"
 
         self.ssh.run(
             "sudo iptables -F && sudo iptables -t nat -F && "
@@ -450,6 +442,58 @@ class ControllerBringup:
         assert aria_verify_rc == 0, "aria2c not found after install"
         assert pigz_verify_rc == 0, "pigz not found after install"
         print(f"[install_download_tools] installed at {aria_verify.strip()}, {pigz_verify.strip()} ✓")
+
+    # Wait up to 5 min for the dpkg lock instead of failing at once -- on a
+    # freshly booted VM, cloud-init / unattended-upgrades often hold it.
+    APT_OPTS = "-o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=300"
+
+    def _apt_install_tools(self, ssh, label: str, attempts: int = 3, wait: int = 30):
+        """
+        apt-get install aria2 + pigz on one Ubuntu node, with retries.
+
+        Builds #277/#278 failed here with only "aria2c/pigz install failed":
+        apt's own output was discarded, so a network/NSG problem, a mirror
+        outage and a held apt lock all looked identical. Now:
+          * waits for cloud-init to finish, and for the dpkg lock (APT_OPTS)
+          * retries `attempts` times, `wait` seconds apart (rides out a slow
+            NSG rule propagation or a short mirror blip)
+          * on each failure prints the tail of apt's output plus a quick
+            connectivity check of the configured mirrors, and raises with
+            the last apt output so the real reason lands in the report.
+        """
+        last = ""
+        for attempt in range(1, attempts + 1):
+            ssh.run("sudo timeout 240 cloud-init status --wait >/dev/null 2>&1 || true", timeout=300)
+            if attempt == 2:
+                # Some images ship with universe disabled (aria2 lives there).
+                ssh.run("sudo add-apt-repository universe -y 2>&1", timeout=120)
+            out_u, rc_u = ssh.run(f"sudo apt-get {self.APT_OPTS} update -y 2>&1", timeout=420)
+            out_i, rc_i = ssh.run(
+                f"sudo DEBIAN_FRONTEND=noninteractive apt-get {self.APT_OPTS} install -y aria2 pigz 2>&1",
+                timeout=480,
+            )
+            if rc_i == 0:
+                if attempt > 1:
+                    print(f"[{label}] aria2/pigz installed on attempt {attempt}/{attempts}")
+                return
+
+            last = (f"apt-get update (exit {rc_u}):\n{out_u.strip()[-1200:]}\n"
+                    f"apt-get install (exit {rc_i}):\n{out_i.strip()[-1200:]}")
+            print(f"[{label}] attempt {attempt}/{attempts} failed:\n{last}")
+            probe, _ = ssh.run(
+                "for h in $(grep -rhoE 'https?://[^/ ]+' /etc/apt/sources.list "
+                "/etc/apt/sources.list.d/ 2>/dev/null | sort -u | head -4); do "
+                "printf '%s -> ' \"$h\"; curl -s -o /dev/null -m 10 -w 'HTTP %{http_code}\\n' \"$h/\" "
+                "|| echo 'UNREACHABLE'; done",
+                timeout=60,
+            )
+            print(f"[{label}] mirror connectivity check:\n{probe.strip() or '(no mirrors found)'}")
+            if attempt < attempts:
+                time.sleep(wait)
+
+        raise AssertionError(
+            f"aria2c/pigz install failed after {attempts} attempts -- last apt output:\n{last}"
+        )
 
     def _download_package(self):
         """Download controller package from S3 using aria2c."""
@@ -687,8 +731,11 @@ class ControllerBringup:
                 _, aria2c_rc = sec_ssh.run("which aria2c 2>/dev/null")
                 _, pigz_rc   = sec_ssh.run("which pigz 2>/dev/null")
                 if aria2c_rc != 0 or pigz_rc != 0:
-                    sec_ssh.run("sudo apt-get -o Acquire::ForceIPv4=true update -y 2>&1 || true", timeout=120)
-                    sec_ssh.run("sudo apt-get -o Acquire::ForceIPv4=true install -y aria2 pigz 2>&1 || true", timeout=180)
+                    if self.profile.os_type == "ubuntu24":
+                        self._apt_install_tools(sec_ssh, f"setup_secondary_nodes node{i}")
+                    else:
+                        out, rc = sec_ssh.run("sudo yum install -y aria2 pigz 2>&1 || sudo dnf install -y aria2 pigz 2>&1", timeout=180)
+                        assert rc == 0, f"aria2c/pigz install failed on node{i}:\n{out[-1500:]}"
                     sec_ssh.run("sudo iptables -F && sudo iptables -t nat -F && sudo iptables -t mangle -F 2>/dev/null || true", timeout=10)
                 tar_check, _ = sec_ssh.run(
                     f"test -f {self.pkg.tar_path} && test ! -f {self.pkg.tar_path}.aria2 && echo COMPLETE || echo MISSING"
