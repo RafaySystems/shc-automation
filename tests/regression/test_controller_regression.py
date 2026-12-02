@@ -1279,6 +1279,57 @@ def oci_vm(oci_profile_fixture):
     return OCIVMManager(oci_profile_fixture)
 
 
+def _join_node_profile(role: str, oci_profile, controller_profile, build_no) -> "dataclasses.dataclass":
+    """OCI profile for a join node: master sized like the controller's control-plane
+    nodes (as Terraform sizes them), worker uses WORKER_*; owner tag + names as before."""
+    tags = dict(oci_profile.tags or {})
+    if os.environ.get("TRIGGERED_BY_EMAIL"):
+        tags["owner"] = os.environ["TRIGGERED_BY_EMAIL"]
+    ocpus, mem = ((float(controller_profile.cpu), float(controller_profile.memory_gb)) if role == "master"
+                  else (WORKER_OCPUS, WORKER_MEMORY_GB))
+    return dataclasses.replace(oci_profile, ocpus=ocpus, memory_gb=mem, tags=tags,
+                               display_name=f"{oci_profile.resolve_display_name(build_no)}-regress-{role}",
+                               ssh_public_key=_public_key_file_for(controller_profile.ssh_key))
+
+
+def prefetch_join_nodes(controller_profile, package_profile, oci_profile, build_no) -> None:
+    """SHC_PREFETCH_JOIN_NODES: runs in a background thread from session start (see
+    conftest._join_node_prefetch and lib/controller/join_prefetch.py). Launches the
+    master + worker join VMs and downloads + extracts the package on them while the
+    controller installs, so the presigned URL is still valid and test_03 doesn't
+    wait for a 61 GB download. config.yaml is written later by regression_nodes.
+    Node dicts go into join_prefetch.REGISTRY["nodes"] as soon as they exist, so
+    the session teardown can always terminate what was launched."""
+    from concurrent.futures import ThreadPoolExecutor
+    from lib.oci.vm_manager import OCIVMManager
+    from lib.controller.bringup import ControllerBringup
+    from lib.controller import join_prefetch
+
+    print(f"[prefetch] preparing join nodes in the background "
+          f"(package URL {join_prefetch.describe_expiry(package_profile.url)})")
+    bringup = ControllerBringup(ssh_client=None, controller_profile=controller_profile,
+                                package_profile=package_profile, oci_profile=oci_profile)
+    bringup.extract_dir = package_profile.extract_dir
+    nodes = join_prefetch.REGISTRY["nodes"]
+    for role in JOIN_ROLES:
+        nodes[role] = {"role": role, "vm": OCIVMManager(_join_node_profile(role, oci_profile, controller_profile, build_no)),
+                       "instance_id": None, "public_ip": None, "private_ips": set(), "prefetched": True}
+
+    def prepare(node):
+        start = time.time()
+        try:
+            _launch_node(node["vm"], node)
+            bringup._setup_one_secondary_node(f"-{node['role']}", node["public_ip"], node["instance_id"],
+                                              None, None)
+            print(f"[prefetch] {node['role']} ready for join in {time.time() - start:.0f}s")
+        except Exception as e:  # noqa: BLE001 -- regression_nodes retries / reports it
+            node["prefetch_error"] = f"{type(e).__name__}: {e}"
+            print(f"[prefetch] {node['role']} preparation FAILED (test_03 will retry): {node['prefetch_error']}")
+
+    with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        list(pool.map(prepare, nodes.values()))
+
+
 @pytest.fixture(scope="module")
 def regression_nodes(request, kube, oci_vm, oci_profile_fixture, controller_profile, package_profile):
     """
@@ -1315,13 +1366,11 @@ def regression_nodes(request, kube, oci_vm, oci_profile_fixture, controller_prof
         print(f"[regression] master join SKIPPED -- etcd not reachable:\n{etcd_error}")
 
     build_no = request.config.getoption("--build-no") or os.environ.get("BUILD_NUMBER") or "local"
-    tags = dict(oci_profile_fixture.tags or {})
-    if os.environ.get("TRIGGERED_BY_EMAIL"):
-        tags["owner"] = os.environ["TRIGGERED_BY_EMAIL"]
-    base_name = oci_profile_fixture.resolve_display_name(build_no)
-    pub_key = _public_key_file_for(controller_profile.ssh_key)
-    sizes = {"master": (float(controller_profile.cpu), float(controller_profile.memory_gb)),
-             "worker": (WORKER_OCPUS, WORKER_MEMORY_GB)}
+    from lib.controller import join_prefetch
+    prefetched = join_prefetch.wait() if join_prefetch.enabled() else {}
+    if join_prefetch.REGISTRY.get("error"):
+        print(f"[regression] background preparation crashed ({join_prefetch.REGISTRY['error']}) "
+              f"-- preparing join nodes now instead")
 
     bringup = ControllerBringup(
         ssh_client=kube.ssh,
@@ -1334,21 +1383,33 @@ def regression_nodes(request, kube, oci_vm, oci_profile_fixture, controller_prof
 
     nodes = {}
     if etcd_error:
-        nodes["master"] = STATE["master"] = {
-            "role": "master", "instance_id": None, "public_ip": None,
-            "error": f"not launched -- etcd not reachable, cannot verify or safely clean up a "
-                     f"control-plane join:\n{etcd_error}",
-        }
+        # A master the background job already launched is kept in `nodes` so the
+        # teardown below terminates it.
+        nodes["master"] = STATE["master"] = dict(prefetched.get("master") or {"role": "master", "instance_id": None,
+                                                                              "public_ip": None})
+        nodes["master"]["error"] = (f"not joined -- etcd not reachable, cannot verify or safely clean up a "
+                                    f"control-plane join:\n{etcd_error}")
+        if prefetched.get("master"):
+            prefetched["master"]["owned_by_suite"] = True
     for role in roles:
-        ocpus, mem = sizes[role]
-        profile = dataclasses.replace(oci_profile_fixture, ocpus=ocpus, memory_gb=mem, tags=tags,
-                                      display_name=f"{base_name}-regress-{role}", ssh_public_key=pub_key)
-        nodes[role] = {"role": role, "vm": OCIVMManager(profile), "instance_id": None, "public_ip": None,
-                       "private_ips": set(), "bringup": bringup, "extract_dir": extract_dir}
-        STATE[role] = nodes[role]
+        node = prefetched.get(role)
+        if node is None:
+            node = {"role": role, "vm": OCIVMManager(_join_node_profile(role, oci_profile_fixture,
+                                                                        controller_profile, build_no)),
+                    "instance_id": None, "public_ip": None, "private_ips": set()}
+        node.update(bringup=bringup, extract_dir=extract_dir, owned_by_suite=True)
+        nodes[role] = STATE[role] = node
 
     def prepare(node):
-        _launch_node(node["vm"], node)
+        if node.get("prefetch_error"):
+            print(f"[regression] {node['role']}: background preparation had failed "
+                  f"({node['prefetch_error']}) -- retrying here")
+        if not node.get("instance_id"):
+            _launch_node(node["vm"], node)
+        elif not node.get("public_ip"):
+            raise AssertionError(f"{node['role']} VM {node['instance_id']} was launched in the background "
+                                 f"but never reached RUNNING: {node.get('prefetch_error')}")
+        # Prefetched node: package already extracted, so this only writes config.yaml.
         bringup._setup_one_secondary_node(f"-{node['role']}", node["public_ip"], node["instance_id"],
                                           config_path, encoded_config)
 
@@ -1371,6 +1432,7 @@ def _teardown_joined_node(request, kube: Kube, node: dict):
     import oci
     if not node.get("instance_id"):
         return
+    node["torn_down"] = True   # conftest's prefetch finalizer must not touch it again
     role, vm = node["role"], node["vm"]
     name = STATE.get(f"{role}_node")
     if name and request.config.getoption("--keep-vm"):

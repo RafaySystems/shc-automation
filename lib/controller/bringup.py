@@ -50,6 +50,7 @@ from typing import Optional, List
 
 from lib.aws.s3_presign import presign_s3_url, redact_presigned
 from lib.controller import pod_triage
+from lib.controller import join_prefetch
 
 
 # ── Retry wait policies per phase ─────────────────────────────────────────────
@@ -517,6 +518,7 @@ class ControllerBringup:
         # Signed right before the download (node has no AWS credentials).
         # -o keeps the saved name identical to the plain URL's file name.
         dl_url = presign_s3_url(self.pkg.url)
+        join_prefetch.assert_presigned_valid(dl_url, "download_package")
         print(f"[download_package] Downloading: {self.pkg.url}")
         out, rc = self.ssh.run(
             f"cd {self.pkg.install_dir} && "
@@ -697,7 +699,12 @@ class ControllerBringup:
 
     def _setup_one_secondary_node(self, i, sec_ip, sec_id, config_path, encoded_config):
         """Set up a single secondary node -- runs concurrently with its
-        siblings, called from _setup_secondary_nodes via ThreadPoolExecutor."""
+        siblings, called from _setup_secondary_nodes via ThreadPoolExecutor.
+
+        encoded_config=None (regression join-node prefetch only): do everything up to and
+        including download + extract, but don't write config.yaml yet -- the controller's
+        config.yaml doesn't exist until its own bringup gets there. A second call with
+        the config later skips the download ("already extracted") and only writes it."""
         from lib.oci.vm_manager import OCINSGManager
         from lib.ssh.ssh_client import SSHClient
 
@@ -747,6 +754,7 @@ class ControllerBringup:
                     # Signed per node, right before its own download, so a
                     # slow sibling can't leave this node with a stale link.
                     dl_url = presign_s3_url(self.pkg.url)
+                    join_prefetch.assert_presigned_valid(dl_url, f"setup_secondary_nodes node{i}")
                     print(f"[setup_secondary_nodes] node{i}: Downloading: {self.pkg.url}")
                     dl_out, dl_rc = sec_ssh.run(
                         f"cd {self.pkg.install_dir} && "
@@ -768,6 +776,10 @@ class ControllerBringup:
                     try: sec_nsg.detach()
                     except: pass
 
+            if encoded_config is None:
+                print(f"[setup_secondary_nodes] node{i} ({sec_ip}) package downloaded + extracted ✓ "
+                      f"(config.yaml written later)")
+                return
             write_out, write_rc = sec_ssh.run(
                 f"echo '{encoded_config}' | base64 -d | sudo tee {config_path} > /dev/null && echo OK"
             )

@@ -567,8 +567,40 @@ def package_profile(request, raw_config):
 
 
 # ── controller_bringup fixture ────────────────────────────────────────────────
+@pytest.fixture(scope="session")
+def _join_node_prefetch(request, controller_profile, package_profile, oci_profile_fixture):
+    """Self-hosted-controller-regression only (SHC_PREFETCH_JOIN_NODES=1 + --run-controller-regression):
+    start preparing the regression suite's join nodes in the background BEFORE the controller
+    bringup starts (controller_bringup depends on this fixture, which guarantees the order).
+    See lib/controller/join_prefetch.py. Without both switches this does nothing.
+
+    Teardown: terminates every VM the background job launched that the regression suite didn't
+    already tear down (e.g. bringup failed, or preflight failed so test_03 never ran)."""
+    from lib.controller import join_prefetch
+    wanted = (join_prefetch.enabled() and request.config.getoption("--run-controller-regression")
+              and not request.config.getoption("--skip-bringup") and oci_profile_fixture is not None)
+    if not wanted:
+        yield
+        return
+    from tests.regression.test_controller_regression import prefetch_join_nodes
+    build_no = request.config.getoption("--build-no") or os.environ.get("BUILD_NUMBER") or "local"
+    join_prefetch.start(prefetch_join_nodes, controller_profile, package_profile, oci_profile_fixture, build_no)
+    yield
+    if request.config.getoption("--keep-vm"):
+        return
+    for node in list(join_prefetch.REGISTRY.get("nodes", {}).values()):
+        if node.get("instance_id") and not node.get("torn_down"):
+            try:
+                print(f"[prefetch] terminating unused join node {node['role']} ({node['instance_id']})")
+                node["vm"].terminate_instance(node["instance_id"], wait=False)
+                node["torn_down"] = True
+            except Exception as e:  # noqa: BLE001
+                print(f"[prefetch] WARNING: could not terminate {node['instance_id']} ({e}) -- delete it in OCI")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def controller_bringup(
+    _join_node_prefetch,
     request,
     ssh_client,
     controller_profile,
