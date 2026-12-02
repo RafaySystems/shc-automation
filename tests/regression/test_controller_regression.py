@@ -68,7 +68,7 @@ pytestmark = [pytest.mark.order(3), pytest.mark.controller_regression]
 # ── Tunables ──────────────────────────────────────────────────────────────────
 
 MASTER_OCPUS = 16.0             # joined control-plane node; memory still matches the controller's
-WORKER_OCPUS = 4.0
+WORKER_OCPUS = 16.0
 WORKER_MEMORY_GB = 32.0
 RESIZE_OCPU_STEP = 1.0           # test_12 grows the target by this much, then restores
 RESIZE_MEMORY_STEP_GB = 8.0
