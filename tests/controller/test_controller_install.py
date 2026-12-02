@@ -285,8 +285,21 @@ class TestPackageSetup:
         attach_output(extras, "DNS check", dns_out)
         print("[test_dns_resolver_configured] DNS: " + dns_out.strip()[:100])
 
-    def test_aria2c_installed(self, ssh_client, controller_profile, nsg_manager, extras):
+    def test_aria2c_installed(self, ssh_client, controller_profile, package_profile, nsg_manager, extras):
         import time
+        from lib.controller import pod_triage
+        if pod_triage.fast_recheck_enabled():
+            # Self-hosted-controller-regression (SHC_FAST_RECHECK=1): bringup already installed
+            # aria2c and finished the download, so skip the NSG re-attach + 30s propagation wait.
+            out, rc = ssh_client.run(
+                "which aria2c 2>/dev/null && aria2c --version 2>/dev/null | head -1 && "
+                "test -f " + package_profile.tar_path + " && ! test -f " + package_profile.tar_path + ".aria2"
+            )
+            if rc == 0 and "aria2" in out.lower():
+                attach_output(extras, "aria2c version", out)
+                print("[test_aria2c_installed] already installed and package downloaded -- no NSG re-attach: "
+                      + out.strip().splitlines()[0])
+                return
         if nsg_manager:
             nsg_manager.attach()
             attach_output(extras, "NSG", "Attached - will stay open through package download")

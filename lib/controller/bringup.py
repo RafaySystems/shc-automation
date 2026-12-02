@@ -49,6 +49,7 @@ import shlex
 from typing import Optional, List
 
 from lib.aws.s3_presign import presign_s3_url, redact_presigned
+from lib.controller import pod_triage
 
 
 # ── Retry wait policies per phase ─────────────────────────────────────────────
@@ -1208,11 +1209,24 @@ class ControllerBringup:
         print(f"[poll_nodes] Timeout after {max_wait}s — current state:\n{out}")
 
     def _poll_pods_running(self, interval: int, max_wait: int, label: str = ""):
-        """Poll kubectl get pods -A every `interval` seconds until all Running/Completed."""
-        deadline     = time.time() + max_wait
+        """Poll kubectl get pods -A every `interval` seconds until all Running/Completed.
+
+        Self-hosted-controller-regression only (env vars, see lib/controller/pod_triage.py):
+          * SHC_ALLOW_UNSCHEDULABLE_PODS -- allow-listed pods that are Pending with no
+            node don't block; they're printed as a warning.
+          * SHC_FAIL_FAST_UNSCHEDULABLE -- once every blocking pod is Pending with a
+            FailedScheduling event for FAIL_FAST_GRACE_S, stop waiting (it can't fix itself).
+          * Either way, Pending pods get a `kubectl describe` dump when we give up.
+        Without those env vars this behaves exactly as before."""
+        start        = time.time()
+        deadline     = start + max_wait
         attempt      = 0
         stable_count = 0
         prev_total   = 0
+        fail_fast    = pod_triage.fail_fast_enabled()
+        allow        = pod_triage.allowed_prefixes()
+        run          = lambda c, t: self.ssh.run(c, timeout=t)
+        warned_allow = set()
 
         while time.time() < deadline:
             attempt += 1
@@ -1230,6 +1244,33 @@ class ControllerBringup:
             not_ready = [l for l in lines if "Running" not in l and "Completed" not in l]
             print(f"[poll_pods][{label}] attempt {attempt}: {total - len(not_ready)}/{total} Running")
 
+            if (allow or fail_fast) and not_ready:
+                blocking = []
+                for l in not_ready:
+                    cols = l.split() + ["", "", "", ""]
+                    ns, pod, status = cols[0], cols[1], cols[3]
+                    if allow and status == "Pending" and any(pod.startswith(p) for p in allow):
+                        if pod not in warned_allow:
+                            msg = pod_triage.failed_scheduling_message(run, ns, pod)
+                            print(f"[poll_pods][{label}] ⚠ allow-listed unschedulable pod {ns}/{pod} -- not waiting for it"
+                                  + (f" (scheduler: {msg})" if msg else ""))
+                            warned_allow.add(pod)
+                        continue
+                    blocking.append((ns, pod, status))
+                if not blocking:
+                    not_ready = []
+                elif fail_fast and time.time() - start >= pod_triage.FAIL_FAST_GRACE_S \
+                        and all(st == "Pending" for _, _, st in blocking):
+                    reasons = {f"{ns}/{pod}": pod_triage.failed_scheduling_message(run, ns, pod)
+                               for ns, pod, _ in blocking}
+                    if all(reasons.values()):
+                        print(f"[poll_pods][{label}] ✗ giving up early after {time.time() - start:.0f}s "
+                              f"(limit {max_wait}s): every blocking pod is unschedulable --")
+                        for ns, pod, _ in blocking:
+                            print(f"  {ns}/{pod}: {reasons[f'{ns}/{pod}']}")
+                            print(pod_triage.describe_pod(run, ns, pod))
+                        return
+
             if not not_ready and total > 0:
                 stable_count = stable_count + 1 if total == prev_total else 0
                 if stable_count >= 2:
@@ -1246,3 +1287,9 @@ class ControllerBringup:
         not_ready = [l for l in lines if "Running" not in l and "Completed" not in l]
         print(f"[poll_pods][{label}] Timeout after {max_wait}s — {len(not_ready)} pods not ready")
         print(out)
+        if fail_fast or allow:
+            for l in not_ready[:10]:
+                cols = l.split()
+                if len(cols) >= 4 and cols[3] == "Pending":
+                    print(f"[poll_pods][{label}] describe {cols[0]}/{cols[1]}:")
+                    print(pod_triage.describe_pod(run, cols[0], cols[1]))

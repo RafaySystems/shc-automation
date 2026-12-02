@@ -269,6 +269,7 @@ class Kube:
         self.key_path = key_path
         self._shells: dict = {}
         self.failed_job_pods: set = set()
+        self.allowed_unschedulable: set = set()   # SHC_ALLOW_UNSCHEDULABLE_PODS matches (warned, not counted)
         self.pod_keys: dict = {}       # unhealthy-pod entry -> stable key (survives pod re-creation)
         self.baseline: dict = {}       # fix 2: key -> entry of pods already unhealthy before the disruption
 
@@ -348,6 +349,14 @@ class Kube:
                 # was down). It never turns Running again; the Job retries with new pods.
                 # Reported in diagnostics/warnings, not counted as an unhealthy node pod.
                 self.failed_job_pods.add(f"{ns}/{pn}")
+                continue
+            from lib.controller import pod_triage
+            if pod_triage.is_allowed_unschedulable(pn, phase, p["spec"].get("nodeName")):
+                # Self-hosted-controller-regression: known pod the single node can't schedule
+                # (SHC_ALLOW_UNSCHEDULABLE_PODS) -- reported once, never counted as unhealthy.
+                if f"{ns}/{pn}" not in self.allowed_unschedulable:
+                    print(f"[regression] WARNING: allow-listed unschedulable pod {ns}/{pn} -- not counted")
+                self.allowed_unschedulable.add(f"{ns}/{pn}")
                 continue
             statuses = p["status"].get("containerStatuses", [])
             if phase != "Running" or not all(c.get("ready") for c in statuses):
@@ -511,12 +520,28 @@ def wait_cluster_health(kube: "Kube", node_timeout: int, pod_timeout: int, label
     except TimeoutError:
         return node_probs, kube.snapshot_unhealthy()
     bad: dict = {}
+    from lib.controller import pod_triage
+    fail_fast = pod_triage.fail_fast_enabled()
+    pods_start = time.time()
 
     def pods_ok():
         nonlocal bad
         bad = kube.snapshot_unhealthy()
         if bad:
             print(f"[regression] {label}: waiting on {len(bad)} unhealthy pod(s): {list(bad.values())[:5]}")
+        # SHC_FAIL_FAST_UNSCHEDULABLE: every remaining pod is Pending with no node and the
+        # scheduler already rejected it -> waiting the full pod_timeout can't change that.
+        if (bad and fail_fast and time.time() - pods_start >= pod_triage.FAIL_FAST_GRACE_S
+                and all("phase=Pending" in e and "<unscheduled>" in e for e in bad.values())):
+            reasons = {e: pod_triage.failed_scheduling_message(kube.run, *e.split(" ", 1)[0].split("/", 1))
+                       for e in bad.values()}
+            if all(reasons.values()):
+                print(f"[regression] {label}: giving up early after {time.time() - pods_start:.0f}s "
+                      f"(limit {pod_timeout}s) -- every unhealthy pod is unschedulable:")
+                for e, m in reasons.items():
+                    print(f"  {e}: {m}")
+                STATE.setdefault("unschedulable_reasons", {}).update(reasons)
+                return True
         return not bad
 
     try:
@@ -1187,13 +1212,29 @@ def _preflight_health(kube, _api_node):
         return
     print("[regression] preflight: checking nodes, etcd, OpenBao and all pods ...")
     node_probs, bad_pods = wait_cluster_health(kube, PREFLIGHT_TIMEOUT, PREFLIGHT_TIMEOUT, "preflight")
-    problems = node_probs + [f"pod not healthy: {e}" for e in bad_pods.values()]
+    from lib.controller import pod_triage
+    reasons = STATE.get("unschedulable_reasons", {})
+    problems = node_probs + [f"pod not healthy: {e}" + (f" -- scheduler: {reasons[e]}" if reasons.get(e) else "")
+                             for e in bad_pods.values()]
+    STATE["preflight_allowed"] = sorted(kube.allowed_unschedulable)
     if problems:
+        # Reported by test_00_preflight as a FAILED test (with this text), and every other
+        # test skips with a pointer to it -- instead of pytest.exit(), which showed the suite
+        # as "Skipped, 0s" in Allure and swallowed the session's FAILURES section.
+        details = []
+        for e in list(bad_pods.values())[:10]:
+            if "phase=Pending" in e:
+                ns, pn = e.split(" ", 1)[0].split("/", 1)
+                details.append(f"── {ns}/{pn} ──\n{pod_triage.describe_pod(kube.run, ns, pn)}")
+        STATE["preflight_details"] = "\n\n".join(details)
         msg = ("PREFLIGHT FAILED -- the cluster was unhealthy before any test ran, so results would be "
                "misleading. Fix these (or set REGRESSION_SKIP_PREFLIGHT=1 to run anyway):\n  - "
                + "\n  - ".join(problems))
+        STATE["preflight_problems"] = msg
         print(f"[regression] {msg}")
-        pytest.exit(msg, returncode=3)
+        if STATE["preflight_details"]:
+            print(STATE["preflight_details"])
+        return
     print("[regression] preflight: OK -- all nodes Ready, etcd healthy, OpenBao unsealed, all pods healthy")
 
 
@@ -1206,6 +1247,8 @@ def _disruption_guard(request, kube):
         as pre-existing and not counted against it (test_10 reuses test_09's baseline)."""
     test = request.node.name.split("[")[0]
     prefix = test[:7]
+    if STATE.get("preflight_problems") and prefix != "test_00":
+        pytest.skip("preflight failed -- see test_00_preflight for the reason")
     kube.baseline = {}
     if prefix == "test_10":
         kube.baseline = STATE.get("baseline_test_09", {})
@@ -1248,6 +1291,8 @@ def regression_nodes(request, kube, oci_vm, oci_profile_fixture, controller_prof
     Master is sized like the existing control-plane nodes (controller_profile
     cpu/memory, as Terraform does); worker uses WORKER_* above.
     """
+    if STATE.get("preflight_problems"):
+        pytest.skip("preflight failed -- see test_00_preflight for the reason (no VMs launched)")
     from concurrent.futures import ThreadPoolExecutor
     from lib.oci.vm_manager import OCIVMManager
     from lib.controller.bringup import ControllerBringup
@@ -1483,6 +1528,17 @@ def _joined_public_ips() -> list:
 # ── Tests ─────────────────────────────────────────────────────────────────────
 
 class TestControllerRegression:
+
+    def test_00_preflight(self, kube, extras):
+        """Start-of-run cluster health (nodes, etcd, OpenBao, all pods) -- checked once by the
+        _preflight_health fixture. Fails with the list of problems; every later test then skips."""
+        allowed = STATE.get("preflight_allowed")
+        if allowed:
+            attach_output(extras, "allow-listed unschedulable pods (warned, not counted)", "\n".join(allowed))
+        if STATE.get("preflight_details"):
+            attach_output(extras, "unhealthy pod details (kubectl describe)", STATE["preflight_details"])
+        problems = STATE.get("preflight_problems")
+        assert not problems, problems
 
     def test_01_list_nodes(self, kube, extras):
         out, rc = kube.k("get nodes -o wide")
