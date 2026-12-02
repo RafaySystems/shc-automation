@@ -65,6 +65,7 @@ pytestmark = [pytest.mark.order(3), pytest.mark.controller_regression]
 
 # ── Tunables ──────────────────────────────────────────────────────────────────
 
+MASTER_OCPUS = 16.0             # joined control-plane node; memory still matches the controller's
 WORKER_OCPUS = 4.0
 WORKER_MEMORY_GB = 32.0
 RESIZE_OCPU_STEP = 1.0           # test_12 grows the target by this much, then restores
@@ -1280,12 +1281,12 @@ def oci_vm(oci_profile_fixture):
 
 
 def _join_node_profile(role: str, oci_profile, controller_profile, build_no) -> "dataclasses.dataclass":
-    """OCI profile for a join node: master sized like the controller's control-plane
-    nodes (as Terraform sizes them), worker uses WORKER_*; owner tag + names as before."""
+    """OCI profile for a join node: master MASTER_OCPUS with the controller's memory,
+    worker WORKER_*; owner tag + names as before."""
     tags = dict(oci_profile.tags or {})
     if os.environ.get("TRIGGERED_BY_EMAIL"):
         tags["owner"] = os.environ["TRIGGERED_BY_EMAIL"]
-    ocpus, mem = ((float(controller_profile.cpu), float(controller_profile.memory_gb)) if role == "master"
+    ocpus, mem = ((MASTER_OCPUS, float(controller_profile.memory_gb)) if role == "master"
                   else (WORKER_OCPUS, WORKER_MEMORY_GB))
     return dataclasses.replace(oci_profile, ocpus=ocpus, memory_gb=mem, tags=tags,
                                display_name=f"{oci_profile.resolve_display_name(build_no)}-regress-{role}",
@@ -1339,8 +1340,7 @@ def regression_nodes(request, kube, oci_vm, oci_profile_fixture, controller_prof
     an "error" key instead of failing the whole fixture (same attempt-every-node
     pattern as _setup_secondary_nodes).
 
-    Master is sized like the existing control-plane nodes (controller_profile
-    cpu/memory, as Terraform does); worker uses WORKER_* above.
+    Master uses MASTER_OCPUS with the controller's memory; worker uses WORKER_* above.
     """
     if STATE.get("preflight_problems"):
         pytest.skip("preflight failed -- see test_00_preflight for the reason (no VMs launched)")
