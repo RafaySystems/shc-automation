@@ -95,3 +95,69 @@ def wait(timeout_s: int = 3600) -> dict:
         if t.is_alive():
             print(f"[prefetch] WARNING: still running after {timeout_s}s -- using whatever is ready")
     return REGISTRY.get("nodes") or {}
+
+
+# ── Copy the package from the controller instead of S3 ──────────────────────
+#   SHC_COPY_PACKAGE_FROM_CONTROLLER=1  (set only by the Self-hosted-controller-regression job)
+# The controller downloads the 61 GB package from S3 once. Right after that, it serves
+# the tarball on its PRIVATE IP (plain HTTP, OCI-internal traffic, no AWS egress) and
+# the prefetched join nodes pull it from there. Each S3 download is ~61 GB of AWS
+# internet egress, so this cuts a regression run from 3 downloads to 1.
+# Only the tarball is exposed: a hard link in a dedicated folder, never /opt/rafay
+# itself (config.yaml etc. stay private). The server stops on its own after
+# SHARE_TTL_S, and regression_nodes stops it as soon as both nodes have their copy.
+# Any failure on this path falls back to the normal S3 download.
+
+SHARE_PORT = 8099
+SHARE_TTL_S = 3 * 3600
+SHARE_RATE_LIMIT = "300M"       # per join node, so the copies don't starve the controller's own install
+PACKAGE_READY = threading.Event()
+
+
+def copy_enabled() -> bool:
+    return enabled() and os.environ.get("SHC_COPY_PACKAGE_FROM_CONTROLLER", "").strip().lower() in ("1", "true", "yes")
+
+
+def share_controller_package(ssh, pkg) -> None:
+    """Called by the controller bringup right after download_package. Never raises:
+    on any problem the join nodes simply fall back to S3."""
+    try:
+        ip_out, _ = ssh.run("ip -4 route get 1.1.1.1 2>/dev/null | "
+                            "awk '{for(i=1;i<=NF;i++) if($i==\"src\") print $(i+1)}'")
+        private_ip = ip_out.strip().splitlines()[0] if ip_out.strip() else ""
+        assert private_ip, "could not determine the controller's private IP"
+        share_dir = f"{pkg.install_dir}/.pkgshare"
+        out, rc = ssh.run(
+            f"sudo mkdir -p {share_dir} && sudo ln -f {pkg.tar_path} {share_dir}/{pkg.name} && "
+            f"sudo chmod 755 {share_dir} && sudo chmod 644 {share_dir}/{pkg.name} && "
+            f"cd {share_dir} && (nohup timeout {SHARE_TTL_S} python3 -m http.server {SHARE_PORT} "
+            f"--bind {private_ip} > /tmp/pkgshare-http.log 2>&1 & echo $! > /tmp/pkgshare-http.pid) && "
+            f"sleep 2 && curl -sfI http://{private_ip}:{SHARE_PORT}/{pkg.name} | head -1", timeout=60)
+        assert rc == 0 and " 200" in out, f"package share did not come up: {out[-300:]}"
+        REGISTRY["package_source"] = f"http://{private_ip}:{SHARE_PORT}/{pkg.name}"
+        print(f"[share_package] join nodes will copy the package from the controller: "
+              f"{REGISTRY['package_source']} (private network, no S3)")
+    except Exception as e:  # noqa: BLE001
+        REGISTRY["package_source"] = None
+        print(f"[share_package] WARNING: could not share the package ({e}) -- join nodes will use S3")
+    finally:
+        PACKAGE_READY.set()
+
+
+def stop_controller_share(run) -> None:
+    """run(cmd, timeout) on the controller. Best effort."""
+    try:
+        run("test -f /tmp/pkgshare-http.pid && kill $(cat /tmp/pkgshare-http.pid) 2>/dev/null; "
+            "rm -f /tmp/pkgshare-http.pid; true", 30)
+        print("[share_package] controller package share stopped")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def wait_for_controller_package(timeout_s: int = 2700):
+    """Background thread: wait until the controller has the package (or gave up).
+    Returns the private URL, or None (=> use S3)."""
+    if not PACKAGE_READY.wait(timeout_s):
+        print(f"[prefetch] controller package not shared after {timeout_s}s -- falling back to S3")
+        return None
+    return REGISTRY.get("package_source")

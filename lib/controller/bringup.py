@@ -155,6 +155,11 @@ class ControllerBringup:
         self._phase("disable_firewall",     self._disable_firewall)
         self._phase("install_download_tools", self._install_download_tools)
         self._phase("download_package",     self._download_package)
+        if join_prefetch.copy_enabled():
+            # Regression job only: let the background-prepared join nodes copy the
+            # tarball from here instead of S3 (never fails the bringup).
+            self._phase("share_package_with_join_nodes",
+                        lambda: join_prefetch.share_controller_package(self.ssh, self.pkg))
         self._phase("extract_package",      self._extract_package)
         self._phase("copy_radm_binary",     self._copy_radm_binary)
         self._phase("create_config_yaml",   self._create_config_yaml)
@@ -697,14 +702,17 @@ class ControllerBringup:
         if errors:
             raise AssertionError("Secondary node setup failed:\n" + "\n".join(errors))
 
-    def _setup_one_secondary_node(self, i, sec_ip, sec_id, config_path, encoded_config):
+    def _setup_one_secondary_node(self, i, sec_ip, sec_id, config_path, encoded_config, download_url=None):
         """Set up a single secondary node -- runs concurrently with its
         siblings, called from _setup_secondary_nodes via ThreadPoolExecutor.
 
         encoded_config=None (regression join-node prefetch only): do everything up to and
         including download + extract, but don't write config.yaml yet -- the controller's
         config.yaml doesn't exist until its own bringup gets there. A second call with
-        the config later skips the download ("already extracted") and only writes it."""
+        the config later skips the download ("already extracted") and only writes it.
+
+        download_url (regression job only): copy the tarball from this URL -- the
+        controller's private package share -- with curl instead of downloading from S3."""
         from lib.oci.vm_manager import OCINSGManager
         from lib.ssh.ssh_client import SSHClient
 
@@ -748,6 +756,20 @@ class ControllerBringup:
                 tar_check, _ = sec_ssh.run(
                     f"test -f {self.pkg.tar_path} && test ! -f {self.pkg.tar_path}.aria2 && echo COMPLETE || echo MISSING"
                 )
+                if "MISSING" in tar_check and download_url:
+                    print(f"[setup_secondary_nodes] node{i}: copying package from the controller: {download_url}")
+                    t0 = time.time()
+                    cp_out, cp_rc = sec_ssh.run(
+                        f"cd {self.pkg.install_dir} && sudo rm -f {shlex.quote(self.pkg.name)}.aria2 && "
+                        f"sudo curl -fsS --retry 3 --retry-delay 10 --limit-rate {join_prefetch.SHARE_RATE_LIMIT} "
+                        f"-o {shlex.quote(self.pkg.name)} {shlex.quote(download_url)} 2>&1",
+                        timeout=3600
+                    )
+                    assert cp_rc == 0, f"Copy from controller failed on node{i} (rc={cp_rc}): {cp_out[-300:]}"
+                    size_out, _ = sec_ssh.run(f"du -sh {self.pkg.tar_path} | awk '{{print $1}}'")
+                    print(f"[setup_secondary_nodes] node{i}: copied {size_out.strip()} from the controller "
+                          f"in {time.time() - t0:.0f}s (no S3)")
+                    tar_check = "COMPLETE"
                 if "MISSING" in tar_check:
                     aria2c_bin_out, _ = sec_ssh.run("which aria2c")
                     aria2c_bin = aria2c_bin_out.strip() or "/usr/bin/aria2c"

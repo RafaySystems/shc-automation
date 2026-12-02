@@ -1320,8 +1320,21 @@ def prefetch_join_nodes(controller_profile, package_profile, oci_profile, build_
         start = time.time()
         try:
             _launch_node(node["vm"], node)
-            bringup._setup_one_secondary_node(f"-{node['role']}", node["public_ip"], node["instance_id"],
-                                              None, None)
+            source = None
+            if join_prefetch.copy_enabled():
+                # SHC_COPY_PACKAGE_FROM_CONTROLLER: wait for the controller's own S3 download,
+                # then copy over the private network (one S3 download per run instead of three).
+                source = join_prefetch.wait_for_controller_package()
+            if source:
+                try:
+                    bringup._setup_one_secondary_node(f"-{node['role']}", node["public_ip"], node["instance_id"],
+                                                      None, None, download_url=source)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[prefetch] {node['role']}: copy from the controller failed ({e}) -- falling back to S3")
+                    source = None
+            if not source:
+                bringup._setup_one_secondary_node(f"-{node['role']}", node["public_ip"], node["instance_id"],
+                                                  None, None)
             print(f"[prefetch] {node['role']} ready for join in {time.time() - start:.0f}s")
         except Exception as e:  # noqa: BLE001 -- regression_nodes retries / reports it
             node["prefetch_error"] = f"{type(e).__name__}: {e}"
@@ -1416,6 +1429,8 @@ def regression_nodes(request, kube, oci_vm, oci_profile_fixture, controller_prof
     try:
         with ThreadPoolExecutor(max_workers=len(roles)) as pool:
             futures = {role: pool.submit(prepare, nodes[role]) for role in roles}
+        if join_prefetch.copy_enabled():
+            join_prefetch.stop_controller_share(kube.run)   # both nodes have their copy (or used S3)
         for role, future in futures.items():
             if future.exception():
                 nodes[role]["error"] = f"{type(future.exception()).__name__}: {future.exception()}"
