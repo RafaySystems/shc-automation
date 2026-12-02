@@ -837,3 +837,12 @@ def build_no(request):
     if not val:
         pytest.skip("--build-no not provided")
     return val
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Record each phase's report on the test item (item.rep_setup / rep_call /
+    rep_teardown) so fixtures can tell after `yield` whether the test failed -- used
+    by the regression suite's failure snapshot and OCI-reset rescue."""
+    outcome = yield
+    rep = outcome.get_result()
+    setattr(item, f"rep_{rep.when}", rep)

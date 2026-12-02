@@ -50,11 +50,13 @@ Typical run against an existing controller:
 """
 
 import base64
+import contextlib
 import dataclasses
 import json
 import os
 import random
 import re
+import threading
 import time
 from typing import Callable, Optional
 
@@ -81,6 +83,12 @@ GATE_POD_SETTLE_TIMEOUT = 300    # fix 2/3: ...then this long for pods, before b
 # test_10 continues test_09 (its node is stopped on purpose); test_13 is cleanup -- neither is gated.
 GATED_TESTS = ("test_06", "test_07", "test_08", "test_09", "test_11", "test_12")
 PODS_SETTLE_TIMEOUT = 1500       # 25 min: stuck Jiva mount + nexus-mount-watchdog (every 5 min) needs ~18 min
+# test_07: kubelet's default evictionHard memory.available=100Mi sits BELOW the point a
+# node stalls (observed: worker froze at 113-146Mi available, SSH dead, then 08-12 waited
+# on it). On the disposable joined worker only, the threshold is raised for the test and
+# the fill never goes below EVICTION_TEST_THRESHOLD - 256Mi, so the node keeps ~768Mi.
+EVICTION_TEST_THRESHOLD = "1Gi"
+EVICTION_TEST_MARGIN_KB = 256 * 1024
 PRESSURE_RELEASE_TIMEOUT = 420   # kubelet evictionPressureTransitionPeriod defaults to 5m
 CPU_BURN_MIN_BUSY_PCT = 90        # test_08: whole-node CPU busy % that proves the burn is real
 
@@ -110,31 +118,151 @@ STATE: dict = {}
 
 # ── Report / polling helpers ──────────────────────────────────────────────────
 
+# ── Logging: Allure steps, per-test command transcript, failure snapshot ──────
+# Everything a test does should be readable in the Allure report, not only in the
+# Jenkins console:
+#   * step(...)          -- a timed Allure step (also printed); every wait_until() is one
+#   * attach_output(...) -- text attached to Allure AND the pytest-html report
+#   * every command the suite runs (controller or node, kubectl or shell) is recorded
+#     and attached to the test as "commands run" (repeated polls collapsed)
+#   * a FAILED test also gets a "failure snapshot": nodes, unhealthy pods, warning
+#     events, and from the test's target node the kubelet log, memory/load, dmesg.
+
+_TRANSCRIPT: list = []
+TRANSCRIPT_MAX_ENTRIES = 600
+TRANSCRIPT_OUTPUT_CHARS = 1500
+
+
+def _allure():
+    try:
+        import allure
+        return allure
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _main_thread() -> bool:
+    # Allure's step/attach bookkeeping belongs to the test thread; background
+    # threads (join-node prep, parallel node setup) only print.
+    return threading.current_thread() is threading.main_thread()
+
+
+@contextlib.contextmanager
+def step(title: str):
+    a = _allure() if _main_thread() else None
+    t0 = time.time()
+    print(f"[step] > {title}")
+    with (a.step(title) if a else contextlib.nullcontext()):
+        try:
+            yield
+        except BaseException as e:  # incl. pytest skip/fail outcomes
+            print(f"[step] x {title} -- {type(e).__name__} after {time.time() - t0:.0f}s")
+            raise
+    print(f"[step] ok {title} ({time.time() - t0:.0f}s)")
+
+
 def attach_output(extras, label: str, content: str):
-    import pytest_html
-    block = f"<pre style='font-size:12px;white-space:pre-wrap'>{content}</pre>"
-    item = pytest_html.extras.html(f"<b>{label}</b>{block}")
-    if hasattr(extras, "append"):
-        extras.append(item)
-    else:
-        extras.extend([item])
+    content = content if isinstance(content, str) else str(content)
+    a = _allure()
+    if a and _main_thread():
+        try:
+            a.attach(content, name=label, attachment_type=a.attachment_type.TEXT)
+        except Exception:  # noqa: BLE001
+            pass
+    if extras is None:
+        return
+    try:
+        import pytest_html
+        block = f"<pre style='font-size:12px;white-space:pre-wrap'>{content}</pre>"
+        item = pytest_html.extras.html(f"<b>{label}</b>{block}")
+        if hasattr(extras, "append"):
+            extras.append(item)
+        else:
+            extras.extend([item])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_command(host: str, cmd: str, rc, seconds: float, out: str):
+    if not _main_thread():
+        return
+    if cmd.rstrip().endswith("-o json 2>/dev/null") or out.lstrip().startswith("{"):
+        out = f"<{len(out)} bytes of JSON>"
+    elif len(out) > TRANSCRIPT_OUTPUT_CHARS:
+        out = f"...<{len(out) - TRANSCRIPT_OUTPUT_CHARS} chars cut>...\n" + out[-TRANSCRIPT_OUTPUT_CHARS:]
+    last = _TRANSCRIPT[-1] if _TRANSCRIPT else None
+    if last and last["cmd"] == cmd and last["host"] == host and last["rc"] == rc and last["out"] == out:
+        last["repeats"] += 1
+        last["seconds"] += seconds
+        return
+    _TRANSCRIPT.append({"t": time.strftime("%H:%M:%S"), "host": host, "cmd": cmd, "rc": rc,
+                        "seconds": seconds, "out": out, "repeats": 1})
+    del _TRANSCRIPT[:-TRANSCRIPT_MAX_ENTRIES]
+
+
+def _format_transcript() -> str:
+    lines = []
+    for e in _TRANSCRIPT:
+        rep = f", repeated x{e['repeats']}" if e["repeats"] > 1 else ""
+        lines.append(f"[{e['t']}] {e['host']} $ {e['cmd'][:400]}\n"
+                     f"    -> rc={e['rc']} ({e['seconds']:.1f}s{rep})")
+        if e["out"].strip():
+            lines.append("    " + e["out"].strip().replace("\n", "\n    "))
+    return "\n".join(lines)
+
+
+def _attach_failure_snapshot(kube: "Kube"):
+    """Cluster + target-node state at the moment a test failed. Never raises."""
+    parts = []
+
+    def grab(title, fn):
+        try:
+            out = fn()
+        except Exception as e:  # noqa: BLE001
+            out = f"(could not collect: {type(e).__name__}: {e})"
+        parts.append(f"===== {title} =====\n{(out or '').strip()}\n")
+
+    grab("kubectl get nodes -o wide", lambda: kube.k("get nodes -o wide", timeout=60)[0])
+    grab("pods not Running/Completed",
+         lambda: kube.run("kubectl get pods -A -o wide --no-headers 2>&1 | "
+                          "grep -vE ' (Running|Completed) ' | head -60", 60)[0] or "(none)")
+    grab("warning events (latest 40)",
+         lambda: kube.run("kubectl get events -A --field-selector type=Warning "
+                          "--sort-by=.lastTimestamp 2>&1 | tail -40", 60)[0])
+    t = STATE.get("last_target")
+    if t is not None and getattr(t, "public_ip", None):
+        try:
+            sh = kube.shell(t.public_ip)
+            sh.run("true", timeout=20)
+        except Exception as e:  # noqa: BLE001
+            parts.append(f"===== target {t.name} =====\nunreachable over SSH: {e}\n")
+        else:
+            grab(f"{t.name}: kubelet log (last 80 lines)",
+                 lambda: sh.run("sudo journalctl -u kubelet --no-pager -n 80 2>&1", timeout=45)[0])
+            grab(f"{t.name}: memory / load", lambda: sh.run("free -m; uptime", timeout=30)[0])
+            grab(f"{t.name}: kernel log (last 30 lines)", lambda: sh.run("sudo dmesg -T 2>&1 | tail -30", timeout=30)[0])
+    attach_output(None, "failure snapshot (cluster + target node)", "\n".join(parts))
 
 
 def wait_until(fn: Callable, timeout: int, interval: int = 10, desc: str = ""):
-    """Poll fn() until truthy. Exceptions count as 'not yet' (API/SSH down during reboot)."""
-    deadline = time.time() + timeout
-    last_err = None
-    while True:
-        try:
-            result = fn()
-            if result:
-                return result
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-        if time.time() >= deadline:
-            raise TimeoutError(f"Timed out after {timeout}s waiting for: {desc}"
-                               + (f" (last error: {last_err})" if last_err else ""))
-        time.sleep(interval)
+    """Poll fn() until truthy. Exceptions count as 'not yet' (API/SSH down during reboot).
+    Shows up in Allure as a timed step "wait <=Ns: <desc>"."""
+    with step(f"wait <={timeout}s: {desc}"):
+        start = time.time()
+        deadline = start + timeout
+        last_err = None
+        while True:
+            try:
+                result = fn()
+                if result:
+                    print(f"[wait] {desc}: done after {time.time() - start:.0f}s (limit {timeout}s)")
+                    return result
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+            if time.time() >= deadline:
+                raise TimeoutError(f"Timed out after {timeout}s waiting for: {desc}"
+                                   + (f" (last error: {last_err})" if last_err else ""))
+            time.sleep(interval)
 
 
 # ── Node object helpers ───────────────────────────────────────────────────────
@@ -196,6 +324,18 @@ def _ensure_connected(client, retries: int = 2, retry_interval: int = 10):
 
 
 def _run_to_eof(client, cmd: str, timeout: int = 180) -> tuple:
+    """_run_to_eof_raw() + record the command and its result in the test's transcript."""
+    t0 = time.time()
+    try:
+        out, rc = _run_to_eof_raw(client, cmd, timeout)
+    except Exception as e:  # noqa: BLE001
+        _record_command(getattr(client, "host", "?"), cmd, f"{type(e).__name__}", time.time() - t0, str(e))
+        raise
+    _record_command(getattr(client, "host", "?"), cmd, rc, time.time() - t0, out)
+    return out, rc
+
+
+def _run_to_eof_raw(client, cmd: str, timeout: int = 180) -> tuple:
     """Run a command and read its output until the channel reports END OF OUTPUT.
 
     lib/ssh/ssh_client.SSHClient.run() stops reading once the exit status has
@@ -481,7 +621,9 @@ def node_level_problems(kube: "Kube") -> list:
     """Cluster problems that make a disruptive test meaningless: a node not Ready,
     unhealthy etcd endpoints, a sealed OpenBao pod. Pods are checked separately."""
     problems = []
-    not_ready = [n["metadata"]["name"] for n in kube.nodes() if not is_ready(n)]
+    quarantined = STATE.get("quarantined", set())
+    not_ready = [n["metadata"]["name"] for n in kube.nodes()
+                 if not is_ready(n) and n["metadata"]["name"] not in quarantined]
     if not_ready:
         problems.append(f"nodes not Ready: {not_ready}")
     try:
@@ -575,15 +717,18 @@ def resolve_nodes(kube: Kube, public_ips: list) -> dict:
 def pick_target(kube: Kube, secondary_ips: list) -> NodeRef:
     """Disruptive-test target: joined worker > joined master > another original
     control-plane node (HA) > the API node (POC)."""
-    if "target" in STATE:
+    quarantined = STATE.get("quarantined", set())
+    if "target" in STATE and STATE["target"].name not in quarantined:
+        STATE["last_target"] = STATE["target"]
         return STATE["target"]
     refs = resolve_nodes(kube, [kube.ssh.host, *secondary_ips, *_joined_public_ips()])
+    refs = {k: v for k, v in refs.items() if k not in quarantined}
     target = (refs.get(STATE.get("worker_node"))
               or refs.get(STATE.get("master_node"))
               or next((r for r in refs.values() if r.is_control_plane and not r.is_api), None)
               or refs[STATE["api_node"]])
     print(f"[regression] disruptive-test target: {target}")
-    STATE["target"] = target
+    STATE["target"] = STATE["last_target"] = target
     return target
 
 
@@ -599,8 +744,10 @@ def pick_random_target(kube: Kube, secondary_ips: list, request, include_api: bo
     Nodes without an SSH address are listed, not silently skipped.
     """
     refs = resolve_nodes(kube, [kube.ssh.host, *secondary_ips, *_joined_public_ips()])
+    quarantined = STATE.get("quarantined", set())
     candidates = sorted(name for name, r in refs.items()
-                        if (include_api or not r.is_api) and (r.is_control_plane or not control_plane_only))
+                        if (include_api or not r.is_api) and (r.is_control_plane or not control_plane_only)
+                        and name not in quarantined)
     unreachable = sorted(n["metadata"]["name"] for n in kube.nodes() if n["metadata"]["name"] not in refs)
     if unreachable:
         print(f"[regression] WARNING: not eligible for random pick (no SSH address -- add their public IPs "
@@ -610,6 +757,7 @@ def pick_random_target(kube: Kube, secondary_ips: list, request, include_api: bo
     choice = random.Random(f"{seed}:{request.node.name}").choice(candidates)
     print(f"[regression] random target: {choice} from {candidates} "
           f"(seed={seed}; re-run with REGRESSION_SEED={seed} to pick the same node)")
+    STATE["last_target"] = refs[choice]
     return refs[choice]
 
 
@@ -680,7 +828,7 @@ def _probe_node_os(shell) -> tuple:
     return values, disks
 
 
-def collect_health(kube: Kube, refs: dict, prev_restarts: dict) -> tuple:
+def collect_health(kube: Kube, refs: dict, prev_restarts: dict, ignore_pods: frozenset = frozenset()) -> tuple:
     """
     One health sample across the whole cluster. Returns (problems, restarts, rows).
 
@@ -704,6 +852,8 @@ def collect_health(kube: Kube, refs: dict, prev_restarts: dict) -> tuple:
         phase, node = p["status"].get("phase"), p["spec"].get("nodeName")
         if phase == "Succeeded" or (phase == "Failed" and p["status"].get("reason") == "Evicted"):
             continue
+        if f"{ns}/{pn}" in ignore_pods:
+            continue   # unhealthy before test_05 started -- reported there, not counted per sample
         if any(o.get("kind") == "Job" for o in p["metadata"].get("ownerReferences", [])):
             # Job/CronJob pods (VolSync backups, nexus-mount-watchdog): a Failed attempt is
             # history (the Job retries with a new pod), and a freshly created one is briefly
@@ -1240,7 +1390,63 @@ def _preflight_health(kube, _api_node):
 
 
 @pytest.fixture(autouse=True)
-def _disruption_guard(request, kube):
+def _test_logging(request, kube):
+    """Per test: start a fresh command transcript; afterwards attach it to Allure,
+    plus a failure snapshot if the test failed (conftest records rep_call)."""
+    _TRANSCRIPT.clear()
+    STATE.pop("last_target", None)
+    yield
+    rep = getattr(request.node, "rep_call", None)
+    if _TRANSCRIPT:
+        attach_output(None, f"commands run ({len(_TRANSCRIPT)})", _format_transcript())
+    if rep is not None and rep.failed:
+        _attach_failure_snapshot(kube)
+
+
+def _joined_node_by_name(name: str) -> Optional[dict]:
+    for role in JOIN_ROLES:
+        node = STATE.get(role)
+        if node and node.get("instance_id") and STATE.get(f"{role}_node") == name:
+            return node
+    return None
+
+
+def _rescue_or_quarantine(kube: "Kube", t: "NodeRef", test: str):
+    """A failed disruptive test left its target NotReady. If the target is a node this
+    suite joined (disposable), hard-reset it through OCI and bring it back. If that
+    fails -- or it's an original node, which is never reset -- quarantine it: later
+    tests ignore it instead of each waiting GATE_NODE_SETTLE_TIMEOUT for it and skipping."""
+    try:
+        if is_ready(kube.node(t.name)):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    joined = _joined_node_by_name(t.name)
+    if joined:
+        try:
+            with step(f"rescue {t.name}: OCI hard reset (left NotReady by {test})"):
+                joined["vm"].compute_client.instance_action(joined["instance_id"], "RESET")
+                oci_wait_state(joined["vm"], joined["instance_id"], "RUNNING")
+                kube.drop_connections()
+                recover_node_services(kube, t.name, t.public_ip)
+                pending = STATE.get("pending_kubelet_restore", {}).pop(t.name, None)
+                if pending:
+                    cfg, bak = pending
+                    kube.shell(t.public_ip).run(f"sudo cp -p {bak} {cfg} && sudo systemctl restart kubelet", timeout=120)
+                    print(f"[regression] {t.name}: original kubelet config restored after reset")
+                kube.wait_ready(t.name)
+            print(f"[regression] {t.name} recovered by OCI reset after {test}")
+            return
+        except Exception as e:  # noqa: BLE001
+            print(f"[regression] rescue of {t.name} failed: {type(e).__name__}: {e}")
+    else:
+        print(f"[regression] {t.name} is an original controller node -- not resetting it")
+    STATE.setdefault("quarantined", set()).add(t.name)
+    print(f"[regression] {t.name} QUARANTINED after {test}: later tests ignore it instead of waiting for it")
+
+
+@pytest.fixture(autouse=True)
+def _disruption_guard(request, kube, _test_logging):
     """fix 3 + fix 2, around every disruptive test:
       - before: wait for node-level health; if the cluster is still broken, SKIP and name
         the test that left it that way (instead of failing for someone else's damage)
@@ -1269,6 +1475,10 @@ def _disruption_guard(request, kube):
     yield
     if prefix in GATED_TESTS or prefix == "test_10":
         STATE["last_disruptive"] = test
+        rep = getattr(request.node, "rep_call", None)
+        t = STATE.get("last_target")
+        if rep is not None and rep.failed and t is not None:
+            _rescue_or_quarantine(kube, t, test)
     kube.baseline = {}
 
 
@@ -1604,6 +1814,68 @@ def _joined_public_ips() -> list:
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
 
+def _pdb_blockers_on_node(kube: "Kube", node_name: str) -> list:
+    """PodDisruptionBudgets with 0 allowed disruptions that select a pod on node_name
+    (matchLabels selectors). Those make `kubectl drain` wait until its timeout."""
+    blockers = []
+    try:
+        pods = kube.pods_on_node(node_name)
+        for pdb in kube.kjson("get pdb -A")["items"]:
+            if pdb.get("status", {}).get("disruptionsAllowed", 1) != 0:
+                continue
+            ns = pdb["metadata"]["namespace"]
+            sel = (pdb["spec"].get("selector") or {}).get("matchLabels") or {}
+            hit = [p["metadata"]["name"] for p in pods if p["metadata"]["namespace"] == ns and sel
+                   and all(p["metadata"].get("labels", {}).get(k) == v for k, v in sel.items())]
+            if hit:
+                spec = pdb["spec"]
+                rule = (f"minAvailable={spec['minAvailable']}" if "minAvailable" in spec
+                        else f"maxUnavailable={spec.get('maxUnavailable')}")
+                blockers.append(f"{ns}/{pdb['metadata']['name']} ({rule}, currentHealthy="
+                                f"{pdb.get('status', {}).get('currentHealthy')}) -> pods {hit}")
+    except Exception as e:  # noqa: BLE001 -- the drain itself will still report the problem
+        print(f"[regression] WARNING: could not check PodDisruptionBudgets: {e}")
+    return blockers
+
+
+def _kubelet_config_path(shell) -> str:
+    out, _ = shell.run("sudo cat /proc/$(pgrep -xo kubelet)/cmdline 2>/dev/null | tr '\\0' '\\n' | "
+                       "sed -n 's/^--config=//p' | head -1")
+    return out.strip() or "/var/lib/kubelet/config.yaml"
+
+
+def _set_eviction_hard(kube: "Kube", shell, t: "NodeRef", eviction_hard: dict) -> tuple:
+    """Write evictionHard into the node's kubelet config (full map: setting only one
+    signal would drop the others' defaults), restart kubelet, wait until configz shows
+    it. Returns (config_path, backup_path) for _restore_kubelet_config()."""
+    cfg = _kubelet_config_path(shell)
+    bak = f"{cfg}.regress-bak"
+    payload = base64.b64encode(json.dumps(eviction_hard).encode()).decode()
+    script = ("import yaml,json,base64,sys; p=sys.argv[1]; c=yaml.safe_load(open(p)) or {}; "
+              f"c['evictionHard']=json.loads(base64.b64decode('{payload}')); "
+              "open(p,'w').write(yaml.safe_dump(c, default_flow_style=False))")
+    out, rc = shell.run(f"sudo cp -p {cfg} {bak} && sudo python3 -c \"{script}\" {cfg} && "
+                        f"sudo systemctl restart kubelet && echo DONE", timeout=120)
+    assert rc == 0 and "DONE" in out, f"could not update kubelet config {cfg} on {t.name}: {out[-300:]}"
+    want = eviction_hard.get("memory.available")
+
+    def applied():
+        cz = json.loads(kube.run(f"kubectl get --raw /api/v1/nodes/{t.name}/proxy/configz 2>/dev/null")[0])
+        return cz["kubeletconfig"].get("evictionHard", {}).get("memory.available") == want
+
+    wait_until(applied, 180, interval=10, desc=f"kubelet on {t.name} reports evictionHard memory.available={want}")
+    kube.wait_ready(t.name)
+    return cfg, bak
+
+
+def _restore_kubelet_config(kube: "Kube", t: "NodeRef", cfg: str, bak: str):
+    out, rc = kube.shell(t.public_ip).run(f"sudo cp -p {bak} {cfg} && sudo rm -f {bak} && "
+                                          f"sudo systemctl restart kubelet && echo DONE", timeout=120)
+    assert rc == 0 and "DONE" in out, f"could not restore kubelet config on {t.name}: {out[-300:]}"
+    kube.wait_ready(t.name)
+    print(f"[regression] {t.name}: original kubelet config restored")
+
+
 class TestControllerRegression:
 
     def test_00_preflight(self, kube, extras):
@@ -1711,11 +1983,22 @@ class TestControllerRegression:
         refs = resolve_nodes(kube, [kube.ssh.host, *secondary_ips, *_joined_public_ips()])
         print(f"[regression] health: OS-level checks on {sorted(refs)}")
 
+        # Pods already unhealthy before sampling starts (e.g. a dgraph replica that never
+        # came up, failed VolSync Job pods) are a separate, pre-existing problem: reported
+        # and attached here, not counted against every sample.
+        pre_existing = sorted(e.split(" ", 1)[0] for e in kube.snapshot_unhealthy().values())
+        if pre_existing:
+            print(f"[regression] health: {len(pre_existing)} pod(s) already unhealthy before sampling "
+                  f"(reported, not counted): {pre_existing}")
+            attach_output(extras, "pods unhealthy before test_05 started (not counted)", "\n".join(pre_existing))
+        ignore = frozenset(pre_existing)
+
         log, failures, prev_restarts = [], [], {}
         for i in range(1, samples + 1):
             ts = time.strftime("%H:%M:%S")
             try:
-                problems, prev_restarts, rows = collect_health(kube, refs, prev_restarts)
+                with step(f"health sample {i}/{samples}"):
+                    problems, prev_restarts, rows = collect_health(kube, refs, prev_restarts, ignore)
             except Exception as e:  # noqa: BLE001
                 problems, rows = [f"health check error: {e}"], []
             status = "OK" if not problems else f"{len(problems)} problem(s)"
@@ -1765,3 +2048,374 @@ class TestControllerRegression:
         kube.wait_pods_healthy(t.name)
         print(f"[regression] {t.name}: all pods Running/ready after recovery")
 
+    def test_07_memory_pressure_evicts_pod(self, kube, secondary_ips, extras):
+        """
+        Fill memory until kubelet's memory.available eviction threshold is breached
+        and verify our lowest-priority victim pod is evicted.
+
+        The memory is written into the victim's memory-backed emptyDir, so evicting
+        the victim releases it -- kubelet stops after one eviction instead of working
+        through the node's real workloads.
+
+        WORKER NODES ONLY (the joined worker). Not run on control-plane nodes: with
+        kubelet's default evictionHard memory.available=100Mi, a busy control-plane
+        node thrashes and stalls (etcd/apiserver included) well before kubelet's
+        threshold is reached -- observed on shc-228-node2 at ~950Mi available.
+        """
+        t = pick_target(kube, secondary_ips)
+        if t.is_control_plane:
+            pytest.skip(f"memory-pressure test needs a worker node; {t.name} is control-plane, where the "
+                        f"default 100Mi eviction threshold is below the point the node starts thrashing. "
+                        f"Run it together with the join: -k 'test_03 or test_04 or test_07 or test_13'")
+        require_healthy_target(kube, t)
+        shell = kube.shell(t.public_ip)
+
+        def meminfo_kb(key):
+            return int(shell.run(f"awk '/^{key}:/ {{print $2}}' /proc/meminfo")[0].strip())
+
+        total_kb = meminfo_kb("MemTotal")
+        try:
+            cfgz = json.loads(kube.run(f"kubectl get --raw /api/v1/nodes/{t.name}/proxy/configz 2>/dev/null")[0])
+            eviction_hard = dict(cfgz["kubeletconfig"].get("evictionHard") or {})
+        except Exception:  # noqa: BLE001
+            eviction_hard = {}
+        hard = eviction_hard.get("memory.available", "100Mi")
+        kubelet_cfg = None
+        if parse_qty_kb(hard, total_kb) < parse_qty_kb(EVICTION_TEST_THRESHOLD, total_kb):
+            # Disposable joined worker only (see EVICTION_TEST_THRESHOLD): at the default 100Mi the
+            # node stalls before kubelet ever evicts. Restored in `finally` (or after an OCI reset).
+            eviction_hard = {**eviction_hard, "memory.available": EVICTION_TEST_THRESHOLD}
+            with step(f"raise kubelet evictionHard memory.available {hard} -> {EVICTION_TEST_THRESHOLD} "
+                      f"on {t.name} (test-only, restored afterwards)"):
+                kubelet_cfg = _set_eviction_hard(kube, shell, t, eviction_hard)
+            STATE.setdefault("pending_kubelet_restore", {})[t.name] = kubelet_cfg
+            hard = EVICTION_TEST_THRESHOLD
+        threshold_kb = parse_qty_kb(hard, total_kb)
+        floor_kb = max(threshold_kb - EVICTION_TEST_MARGIN_KB, min(64 * 1024, threshold_kb // 2))
+        print(f"[regression] {t.name} (worker): "
+              f"MemTotal={total_kb // 1024}Mi evictionHard memory.available={hard} "
+              f"-> never below MemAvailable={floor_kb // 1024}Mi")
+
+        # Airgapped: use the pause image that is guaranteed to be cached on every node
+        images_out, _ = shell.run("sudo crictl images -o json 2>/dev/null || "
+                                  "sudo ctr -n k8s.io images ls -q 2>/dev/null")
+        try:
+            tags = [tg for img in json.loads(images_out).get("images", []) for tg in (img.get("repoTags") or [])]
+        except ValueError:
+            tags = images_out.split()
+        pause = next((tg for tg in tags if "pause:" in tg), None)
+        if not pause:
+            pytest.skip(f"No pause image cached on {t.name}")
+        print(f"[regression] victim image (cached on node): {pause}")
+
+        kube.apply({"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass",
+                    "metadata": {"name": VICTIM_PRIORITY}, "value": -1000000, "globalDefault": False,
+                    "description": "controller regression eviction victim"})
+        kube.apply({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": VICTIM_POD, "namespace": VICTIM_NS, "labels": {"app": "controller-regression"}},
+            "spec": {
+                "nodeName": t.name, "priorityClassName": VICTIM_PRIORITY, "restartPolicy": "Never",
+                "tolerations": [{"operator": "Exists"}],
+                # The volume must be mounted by a container: kubelet only sets up volumes
+                # that some container mounts, and skips declared-but-unused ones entirely.
+                "containers": [{"name": "victim", "image": pause, "imagePullPolicy": "Never",
+                                "volumeMounts": [{"name": "hog", "mountPath": "/hog"}]}],
+                "volumes": [{"name": "hog", "emptyDir": {"medium": "Memory", "sizeLimit": f"{total_kb}Ki"}}],
+            },
+        })
+
+        def victim():
+            return kube.kjson(f"get pod {VICTIM_POD} -n {VICTIM_NS} --ignore-not-found")
+
+        def victim_evicted():
+            p = victim()
+            return bool(p and p["status"].get("reason") == "Evicted")
+
+        pressure_seen = False
+        vol = ""
+        try:
+            try:
+                pod = wait_until(lambda: (p := victim()) and p["status"].get("phase") == "Running" and p,
+                                 180, desc="victim pod Running")
+            except TimeoutError:
+                p = victim() or {}
+                states = [c.get("state") for c in p.get("status", {}).get("containerStatuses", [])]
+                raise AssertionError(f"victim pod never reached Running on {t.name}: "
+                                     f"phase={p.get('status', {}).get('phase')} "
+                                     f"conditions={p.get('status', {}).get('conditions')} states={states}")
+            uid = pod["metadata"]["uid"]
+            print(f"[regression] victim {VICTIM_POD} Running on {t.name} (uid {uid})")
+
+            # Locate the victim's memory-backed volume from the node's actual tmpfs mounts:
+            # kubelet's root dir is not always /var/lib/kubelet (e.g. moved under /data).
+            mounts, _ = shell.run(f"findmnt -rn -t tmpfs -o TARGET | grep '/pods/{uid}/volumes/"
+                                  f"kubernetes.io~empty-dir/hog$'")
+            vol = mounts.strip().splitlines()[0] if mounts.strip() else ""
+            assert vol, (f"memory-backed volume of {VICTIM_POD} (uid {uid}) is not mounted as tmpfs on {t.name} "
+                         f"-- `findmnt -t tmpfs | grep {uid}` on the node should show it")
+            print(f"[regression] victim memory volume: {vol}")
+            shell.run(f"sudo mount -o remount,size={total_kb}k {vol}")   # in case tmpfs got a small default
+
+            chunks, filled_kb, at_floor_since = 0, 0, None
+            deadline = time.time() + 1200
+            while time.time() < deadline:
+                if cond(kube.node(t.name), "MemoryPressure") == "True":
+                    pressure_seen = True
+                if pressure_seen or victim_evicted():
+                    break
+                gap_kb = meminfo_kb("MemAvailable") - floor_kb
+                if gap_kb > 8 * 1024:
+                    # big strides while far from the floor, 256Mi steps close to it, then
+                    # exactly down to the floor (which sits below kubelet's threshold)
+                    if gap_kb > 2 * 1024 * 1024:
+                        chunk = min(gap_kb // 2, 4 * 1024 * 1024)
+                    else:
+                        chunk = min(256 * 1024, gap_kb)
+                    chunks += 1
+                    try:
+                        out, rc = shell.run(f"sudo timeout 60 fallocate -l {chunk}K {vol}/fill-{chunks} 2>&1",
+                                            timeout=90)
+                    except TimeoutError:
+                        out, rc = "write did not return within 90s (node stalling under memory pressure)", 124
+                    assert rc == 0, f"could not fill memory on {t.name} ({vol}/fill-{chunks}): {out.strip()[-300:]}"
+                    filled_kb += chunk
+                    print(f"[regression]   +{chunk // 1024}Mi (total {filled_kb // 1024}Mi) -> "
+                          f"MemAvailable {meminfo_kb('MemAvailable') // 1024}Mi")
+                    at_floor_since = None
+                else:
+                    # At the safety floor: give kubelet's 10s eviction loop time, never fill further
+                    at_floor_since = at_floor_since or time.time()
+                    if time.time() - at_floor_since > 90:
+                        break
+                time.sleep(5)
+            print(f"[regression] filled {filled_kb // 1024}Mi in {chunks} chunk(s); "
+                  f"MemoryPressure observed={pressure_seen}")
+            assert pressure_seen or victim_evicted(), (
+                f"kubelet reported no MemoryPressure with MemAvailable held at the safety floor "
+                f"({floor_kb // 1024}Mi) for 90s -- not filling further on {t.name}")
+
+            def evicted_watch():
+                nonlocal pressure_seen
+                if cond(kube.node(t.name), "MemoryPressure") == "True":
+                    pressure_seen = True
+                return victim_evicted()
+
+            wait_until(evicted_watch, 300, interval=5, desc=f"kubelet evicts {VICTIM_POD}")
+            msg = victim()["status"].get("message", "")
+            attach_output(extras, "eviction", f"node={t.name}\nthreshold={hard}\n{msg}")
+            assert pressure_seen, "Pod was evicted but the node never reported MemoryPressure=True"
+        finally:
+            # Release the memory directly first -- deleting the pod relies on kubelet,
+            # which is itself starved if the node is under heavy pressure.
+            if vol:
+                try:
+                    kube.shell(t.public_ip).run(f"sudo pkill -9 -x fallocate; sudo rm -f {vol}/fill-*", timeout=120)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[regression] WARNING: could not release memory on {t.name} directly ({e}) -- "
+                          f"run `sudo rm -f {vol}/fill-*` on the node")
+            kube.k(f"delete pod {VICTIM_POD} -n {VICTIM_NS} --ignore-not-found --timeout=180s", timeout=240)
+            kube.k(f"delete priorityclass {VICTIM_PRIORITY} --ignore-not-found")
+            if kubelet_cfg:
+                try:
+                    with step(f"restore original kubelet config on {t.name}"):
+                        _restore_kubelet_config(kube, t, *kubelet_cfg)
+                    STATE.get("pending_kubelet_restore", {}).pop(t.name, None)
+                except Exception as e:  # noqa: BLE001 -- the OCI-reset rescue restores it later
+                    print(f"[regression] WARNING: kubelet config not restored on {t.name} yet ({e}) "
+                          f"-- will be restored after the node is recovered")
+
+        wait_until(lambda: cond(kube.node(t.name), "MemoryPressure") == "False",
+                   PRESSURE_RELEASE_TIMEOUT, interval=15, desc=f"MemoryPressure cleared on {t.name}")
+        kube.wait_ready(t.name)
+        kube.wait_pods_healthy(t.name)
+        readyz, _ = kube.k("get --raw '/readyz?verbose'")
+        assert "readyz check passed" in readyz, \
+            f"apiserver not healthy after memory pressure on {t.name}: " \
+            f"{[l for l in readyz.splitlines() if l.strip().startswith('[-]')] or readyz[-300:]}"
+        print(f"[regression] {t.name} recovered: MemoryPressure cleared, Ready, pods healthy, apiserver/etcd ok")
+
+    def test_08_cpu_pressure_does_not_evict(self, kube, secondary_ips):
+        """
+        Kubernetes has no CPU eviction signal: CPU is compressible, pods get throttled,
+        not evicted. Saturate every core; the node must stay Ready and evict nothing.
+        """
+        t = pick_target(kube, secondary_ips)
+        require_healthy_target(kube, t)
+        shell = kube.shell(t.public_ip)
+        evicted_before = kube.evicted_pods(t.name)
+        burn = 120
+        nproc = int(shell.run("nproc")[0].strip())
+        try:
+            shell.run(f"nohup sh -c 'for i in $(seq {nproc}); do timeout {burn} yes >/dev/null & done; wait' "
+                      f">/dev/null 2>&1 &", timeout=15)
+            time.sleep(5)
+            busy = cpu_busy_pct(shell)
+            print(f"[regression] {t.name}: {nproc} cores, CPU busy {busy:.0f}% (burn running)")
+            assert busy >= CPU_BURN_MIN_BUSY_PCT, \
+                f"CPU burn did not take effect: CPU busy {busy:.0f}% < {CPU_BURN_MIN_BUSY_PCT}% on {t.name}"
+            end = time.time() + burn - 20
+            while time.time() < end:
+                n = kube.node(t.name)
+                assert is_ready(n), f"{t.name} went NotReady under CPU saturation"
+                print(f"[regression]   {t.name}: Ready, CPU busy {cpu_busy_pct(shell):.0f}%")
+                time.sleep(10)
+        finally:
+            shell.run("pkill -x yes || true")
+        new_evictions = kube.evicted_pods(t.name) - evicted_before
+        assert not new_evictions, f"Pods evicted under CPU pressure (unexpected): {new_evictions}"
+        kube.wait_pods_healthy(t.name)
+
+    def test_09_oci_shutdown_node_goes_notready(self, kube, oci_vm, secondary_ips, request):
+        # Random control-plane node, never the API node (kubectl runs there, so nothing
+        # would be left to observe NotReady from). REGRESSION_SEED=<seed> repeats a pick.
+        try:
+            t = pick_random_target(kube, secondary_ips, request,
+                                   include_api=False, control_plane_only=True)
+        except AssertionError:
+            pytest.skip("No non-API control-plane node reachable over SSH (POC / single node?)")
+        require_healthy_target(kube, t)
+        ocid = instance_ocid(kube.shell(t.public_ip))
+        STATE["shutdown"] = (t.name, ocid, t.public_ip)   # set first so test_10 always powers it back on
+        print(f"[regression] stopping {t.name} ({ocid}) from OCI")
+        oci_vm.compute_client.instance_action(ocid, "SOFTSTOP")
+        oci_wait_state(oci_vm, ocid, "STOPPED")
+        kube.close_shells()
+        n = kube.wait_ready(t.name, ready=False)
+        print(f"[regression] {t.name} NotReady (Ready={cond(n, 'Ready')}) after OCI stop")
+
+    def test_10_oci_start_node_back_to_ready(self, kube, oci_vm):
+        if "shutdown" not in STATE:
+            pytest.skip("No node was shut down")
+        name, ocid, public_ip = STATE.pop("shutdown")
+        if oci_vm.get_instance_state(ocid) != "RUNNING":
+            oci_vm.compute_client.instance_action(ocid, "START")
+        oci_wait_state(oci_vm, ocid, "RUNNING")
+        recover_node_services(kube, name, public_ip)
+        kube.wait_ready(name)
+        kube.wait_pods_healthy(name)
+
+    def test_11_reboot_node_returns_ready(self, kube, secondary_ips, request):
+        t = pick_random_target(kube, secondary_ips, request, include_api=False, control_plane_only=True)
+        require_healthy_target(kube, t)
+        before = boot_id(kube.node(t.name))
+        kube.shell(t.public_ip).run("sudo nohup sh -c 'sleep 3; systemctl reboot' >/dev/null 2>&1 &", timeout=15)
+        time.sleep(30)
+        kube.drop_connections()
+        recover_node_services(kube, t.name, t.public_ip)
+
+        def rebooted_and_ready():
+            n = kube.node(t.name)
+            return n if boot_id(n) != before and is_ready(n) else None
+
+        wait_until(rebooted_and_ready, NODE_READY_TIMEOUT + 300, interval=15,
+                   desc=f"{t.name} rebooted (new bootID) and Ready")
+        kube.wait_pods_healthy(t.name)
+
+    def test_12_oci_resize_node_pods_running(self, kube, oci_vm, secondary_ips, request):
+        t = pick_random_target(kube, secondary_ips, request, include_api=False, control_plane_only=True)
+        require_healthy_target(kube, t)
+        ocid = instance_ocid(kube.shell(t.public_ip))
+        inst = oci_vm.compute_client.get_instance(ocid).data
+        if not inst.shape.endswith(".Flex"):
+            pytest.skip(f"{t.name} uses fixed shape {inst.shape}; only Flex shapes can be resized")
+        orig = (float(inst.shape_config.ocpus), float(inst.shape_config.memory_in_gbs))
+        grown = (orig[0] + RESIZE_OCPU_STEP, orig[1] + RESIZE_MEMORY_STEP_GB)
+
+        def resize_and_verify(ocpus, mem_gb):
+            print(f"[regression] resizing {t.name} -> {ocpus} OCPU / {mem_gb} GB")
+            new_inst = oci_resize(oci_vm, ocid, ocpus, mem_gb)
+            kube.drop_connections()
+            recover_node_services(kube, t.name, t.public_ip)
+            vcpus = int(new_inst.shape_config.vcpus)
+
+            def capacity_applied():
+                n = kube.node(t.name)
+                return n if is_ready(n) and int(n["status"]["capacity"]["cpu"]) == vcpus else None
+
+            n = wait_until(capacity_applied, NODE_READY_TIMEOUT + 300, interval=15,
+                           desc=f"{t.name} Ready with cpu capacity {vcpus}")
+            mem_kb = parse_qty_kb(n["status"]["capacity"]["memory"])
+            assert mem_kb >= mem_gb * 1024 ** 2 * 0.9, \
+                f"{t.name} memory capacity {mem_kb // 1024}Mi does not reflect {mem_gb} GB"
+            kube.wait_pods_healthy(t.name)
+
+        try:
+            resize_and_verify(*grown)
+        finally:
+            resize_and_verify(*orig)
+
+    def test_13_node_removal_drain_and_delete(self, kube, extras):
+        """
+        Remove every node this run joined: worker first, master last.
+          worker: drain -> stop kubelet -> delete Node
+          master: drain -> etcdctl member remove (etcd back to its original
+                  members, all healthy) -> stop kubelet + containerd -> delete Node
+        kubelet is stopped before the delete, otherwise it re-registers the Node.
+        """
+        joined = _joined()
+        if not joined:
+            pytest.skip("No node was joined")
+        problems = []
+        for role in ("worker", "master"):
+            name = joined.get(role)
+            if not name:
+                continue
+            try:
+                self._remove_node(kube, role, name, extras)
+                STATE.pop(f"{role}_node", None)
+            except (AssertionError, TimeoutError, RuntimeError) as e:
+                problems.append(f"{role} {name}: {e}")
+        STATE.pop("target", None)
+        attach_output(extras, "nodes after removal", kube.k("get nodes -o wide")[0])
+        assert not problems, "removal problems:\n" + "\n".join(problems)
+
+    @staticmethod
+    def _remove_node(kube: Kube, role: str, name: str, extras):
+        assert name != STATE["api_node"], "Refusing to remove the API node"
+        node = STATE[role]
+        # Leftover from test_07 that can't terminate on a stalled node and would block the drain.
+        kube.k(f"delete pod {VICTIM_POD} -n {VICTIM_NS} --ignore-not-found --grace-period=0 --force", timeout=60)
+
+        if name in STATE.get("quarantined", set()):
+            print(f"[regression] {name} is quarantined (unreachable) -- skipping drain, removing it directly")
+        else:
+            blockers = _pdb_blockers_on_node(kube, name)
+            assert not blockers, (
+                f"drain of {name} would hang: these PodDisruptionBudgets allow 0 disruptions and cover pods "
+                f"on the node (a single-replica workload with minAvailable>=1 can never be evicted):\n  "
+                + "\n  ".join(blockers))
+            with step(f"drain {name} ({role})"):
+                out, rc = kube.k(f"drain {name} --ignore-daemonsets --delete-emptydir-data --force --timeout=600s",
+                                 timeout=700)
+            attach_output(extras, f"kubectl drain {name} ({role})", out)
+            assert rc == 0, f"drain failed: {out[-500:]}"
+            assert kube.node(name)["spec"].get("unschedulable") is True, "not cordoned after drain"
+            leftover = [
+                f'{p["metadata"]["namespace"]}/{p["metadata"]["name"]}'
+                for p in kube.pods_on_node(name)
+                if p["status"].get("phase") not in ("Succeeded", "Failed")
+                and not any(o["kind"] in ("DaemonSet", "Node") for o in p["metadata"].get("ownerReferences", []))
+            ]
+            assert not leftover, f"workload pods still on the node after drain: {leftover}"
+
+        services = "kubelet"
+        if role == "master":
+            removed = _remove_etcd_members(kube, name, node.get("private_ips") or set())
+            assert removed, f"no etcd member found for {name}"
+            baseline = STATE.get("etcd_baseline") or set()
+            wait_until(lambda: {m.get("name") for m in etcd_members(kube)} == baseline, 120, interval=10,
+                       desc=f"etcd members back to {sorted(baseline)}")
+            unhealthy = etcd_unhealthy_endpoints(kube)
+            assert not unhealthy, f"etcd unhealthy after member remove: {unhealthy}"
+            out, _ = etcdctl(kube, "member list -w table")
+            attach_output(extras, "etcd members after removal", out)
+            services = "kubelet containerd"   # stops this node's apiserver/etcd containers too
+
+        if name not in STATE.get("quarantined", set()):
+            kube.shell(node["public_ip"]).run(f"sudo systemctl disable --now kubelet && sudo systemctl stop {services}")
+        out, rc = kube.k(f"delete node {name} --timeout=180s", timeout=240)
+        assert rc == 0, f"delete node failed: {out}"
+        wait_until(lambda: not kube.node_exists(name), 180, desc=f"{name} removed")
+        time.sleep(60)
+        assert not kube.node_exists(name), "Node re-registered after delete"
