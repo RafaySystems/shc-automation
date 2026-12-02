@@ -52,6 +52,7 @@ Typical run against an existing controller:
 import base64
 import contextlib
 import dataclasses
+import datetime
 import json
 import os
 import random
@@ -82,6 +83,11 @@ GATE_POD_SETTLE_TIMEOUT = 300    # fix 2/3: ...then this long for pods, before b
 # fix 3: tests that disturb the cluster and therefore need a healthy cluster to start from.
 # test_10 continues test_09 (its node is stopped on purpose); test_13 is cleanup -- neither is gated.
 GATED_TESTS = ("test_06", "test_07", "test_08", "test_09", "test_11", "test_12")
+# Pods stuck pulling images don't heal by waiting PODS_SETTLE_TIMEOUT (build #5: 25 min on
+# haproxy-ingress/node-exporter/postgres "not found" on the new nodes). After this long the
+# wait stops and the registry behind the image is diagnosed instead.
+IMAGE_PULL_FAIL_FAST_S = 180
+IMAGE_PULL_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "ErrImageNeverPull")
 PODS_SETTLE_TIMEOUT = 1500       # 25 min: stuck Jiva mount + nexus-mount-watchdog (every 5 min) needs ~18 min
 # test_07: kubelet's default evictionHard memory.available=100Mi sits BELOW the point a
 # node stalls (observed: worker froze at 113-146Mi available, SSH dead, then 08-12 waited
@@ -89,6 +95,12 @@ PODS_SETTLE_TIMEOUT = 1500       # 25 min: stuck Jiva mount + nexus-mount-watchd
 # the fill never goes below EVICTION_TEST_THRESHOLD - 256Mi, so the node keeps ~768Mi.
 EVICTION_TEST_THRESHOLD = "1Gi"
 EVICTION_TEST_MARGIN_KB = 256 * 1024
+# test_07 steers the fill by kubelet's OWN signal (stats/summary node.memory.availableBytes
+# = the memory.available that evictionHard is compared against). In build #5 the fill held
+# Linux MemAvailable at ~770Mi -- below the 1Gi threshold -- yet kubelet, which counts memory
+# differently, never reported MemoryPressure. MemAvailable is still watched as a hard floor
+# so the node itself is never starved.
+MEMAVAILABLE_SAFETY_FLOOR_KB = 512 * 1024
 PRESSURE_RELEASE_TIMEOUT = 420   # kubelet evictionPressureTransitionPeriod defaults to 5m
 CPU_BURN_MIN_BUSY_PCT = 90        # test_08: whole-node CPU busy % that proves the burn is real
 
@@ -529,8 +541,30 @@ class Kube:
 
         self.failed_job_pods.clear()
         start = time.time()
+        pull_failures: dict = {}
+        plain_check = check
+
+        def check():  # noqa: F811 -- wraps the check above with the image-pull fail-fast
+            nonlocal pull_failures
+            healthy = plain_check()
+            if not healthy and time.time() - start >= IMAGE_PULL_FAIL_FAST_S:
+                waiting_on = {e.split(" ", 1)[0] for e in last}
+                pull_failures = {k: v for k, v in self.image_pull_failures(name).items() if k in waiting_on}
+                if pull_failures:
+                    return True   # stop waiting: an image that isn't in the registry won't appear by itself
+            return healthy
+
         try:
             wait_until(check, timeout, interval=15, desc=f"all pods Running on {name}")
+            if pull_failures:
+                report = self.registry_diagnosis(pull_failures)
+                attach_output(None, f"image pull failures on {name} -- registry diagnosis", report)
+                print(f"[regression] image pull failures on {name}:\n{report}")
+                summary = "; ".join(f"{pod}: {', '.join(sorted({c[1] for c in cs}))}" for pod, cs in pull_failures.items())
+                raise AssertionError(
+                    f"Pods on {name} cannot pull their images (stopped waiting after {IMAGE_PULL_FAIL_FAST_S}s "
+                    f"instead of {timeout}s): {summary}. Registry diagnosis attached -- first lines:\n"
+                    + "\n".join(report.splitlines()[:12]))
             print(f"[regression] pods healthy on {name} after {time.time() - start:.0f}s "
                   f"(limit {timeout}s)")
             if pre_existing:
@@ -593,6 +627,57 @@ class Kube:
                           attachment_type=allure.attachment_type.TEXT)
         except Exception:  # noqa: BLE001
             pass
+
+    def image_pull_failures(self, name: str) -> dict:
+        """{'ns/pod': [(container, image, reason, message), ...]} for containers on node
+        `name` waiting on an image pull failure."""
+        out = {}
+        for p in self.pods_on_node(name):
+            key = f'{p["metadata"]["namespace"]}/{p["metadata"]["name"]}'
+            st = p.get("status", {})
+            for cs in (st.get("initContainerStatuses") or []) + (st.get("containerStatuses") or []):
+                w = (cs.get("state") or {}).get("waiting") or {}
+                if w.get("reason") in IMAGE_PULL_REASONS:
+                    out.setdefault(key, []).append((cs["name"], cs.get("image", "?"), w["reason"],
+                                                    (w.get("message") or "")[-300:]))
+        return out
+
+    def registry_diagnosis(self, failures: dict) -> str:
+        """For every image that fails to pull: which IPs the registry name resolves to
+        (consul, from the controller), and whether each one has the image's manifest.
+        'present on some, missing on others' = the registries behind the name disagree."""
+        node_by_ip = {internal_ip(n): n["metadata"]["name"] for n in self.nodes()}
+        accept = ("application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,"
+                  "application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json")
+        lines, images = [], sorted({c[1] for cs in failures.values() for c in cs})
+        for pod, cs in failures.items():
+            for container, image, reason, msg in cs:
+                lines.append(f"{pod} [{container}] {reason}: {image}\n    {msg}")
+        lines.append("")
+        for image in images:
+            m = re.match(r"^([^/]+)/(.+?)(?:@(sha256:[0-9a-f]+)|:([^:/@]+))?$", image)
+            if not m:
+                lines.append(f"{image}: cannot parse image reference")
+                continue
+            host, repo, digest, tag = m.groups()
+            ref = digest or tag or "latest"
+            hostname, _, port = host.partition(":")
+            ips_out, _ = self.run(f"getent ahostsv4 {hostname} | awk '{{print $1}}' | sort -u", 30)
+            ips = [ip for ip in ips_out.split() if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip)]
+            lines.append(f"{image}\n  {hostname} resolves to: "
+                         + (", ".join(f"{ip} ({node_by_ip.get(ip, '?')})" for ip in ips) or "NOTHING"))
+            have, missing = [], []
+            for ip in ips:
+                code, _ = self.run(f"curl -s -o /dev/null -m 15 -w '%{{http_code}}' -H 'Accept: {accept}' "
+                                   f"http://{ip}:{port or '80'}/v2/{repo}/manifests/{ref}", 30)
+                (have if code.strip() == "200" else missing).append(f"{ip} ({node_by_ip.get(ip, '?')}) -> HTTP {code.strip()}")
+            lines += [f"    has it:     {h}" for h in have] + [f"    MISSING it: {x}" for x in missing]
+            if have and missing:
+                lines.append("    => the registries behind this name DISAGREE: pulls routed to the endpoints "
+                             "above that miss the image fail with 'not found'")
+            elif missing and not have:
+                lines.append("    => no registry endpoint has this image")
+        return "\n".join(lines)
 
     def evicted_pods(self, name: str) -> set:
         return {f'{p["metadata"]["namespace"]}/{p["metadata"]["name"]}'
@@ -1361,6 +1446,10 @@ def _preflight_health(kube, _api_node):
     if os.environ.get("REGRESSION_SKIP_PREFLIGHT") == "1":
         print("[regression] preflight: SKIPPED (REGRESSION_SKIP_PREFLIGHT=1)")
         return
+    try:
+        STATE["controller_ocid"] = instance_ocid(kube.shell(kube.ssh.host))
+    except Exception as e:  # noqa: BLE001 -- only needed for evidence if the controller dies later
+        print(f"[regression] WARNING: could not read the controller's OCI instance id ({e})")
     print("[regression] preflight: checking nodes, etcd, OpenBao and all pods ...")
     node_probs, bad_pods = wait_cluster_health(kube, PREFLIGHT_TIMEOUT, PREFLIGHT_TIMEOUT, "preflight")
     from lib.controller import pod_triage
@@ -1395,12 +1484,104 @@ def _test_logging(request, kube):
     plus a failure snapshot if the test failed (conftest records rep_call)."""
     _TRANSCRIPT.clear()
     STATE.pop("last_target", None)
+    if STATE.get("controller_down"):
+        pytest.skip(STATE["controller_down"])
     yield
     rep = getattr(request.node, "rep_call", None)
     if _TRANSCRIPT:
         attach_output(None, f"commands run ({len(_TRANSCRIPT)})", _format_transcript())
     if rep is not None and rep.failed:
-        _attach_failure_snapshot(kube)
+        _check_controller(request, kube, request.node.name)
+        if not STATE.get("controller_down"):
+            _attach_failure_snapshot(kube)
+
+
+CONTROLLER_PROBE_ATTEMPTS = 3          # x ~20s: a dead controller is declared after ~1 min, not 4 x 11 min
+CONSOLE_HISTORY_BYTES = 200_000
+
+
+def _controller_alive(kube: "Kube") -> bool:
+    """Fast, independent probe: fresh TCP+SSH connection and a trivial command."""
+    from lib.ssh.ssh_client import SSHClient
+    for attempt in range(1, CONTROLLER_PROBE_ATTEMPTS + 1):
+        probe = SSHClient(host=kube.ssh.host, user=kube.user, key_path=kube.key_path)
+        try:
+            probe.connect(retries=1, retry_interval=0)
+            out, rc = _run_to_eof_raw(probe, "echo alive", 20)
+            if rc == 0 and "alive" in out:
+                return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[regression] controller probe {attempt}/{CONTROLLER_PROBE_ATTEMPTS}: {type(e).__name__}: {e}")
+        finally:
+            try:
+                probe.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(10)
+    return False
+
+
+def _capture_controller_evidence(request, kube: "Kube", when: str):
+    """The controller stopped answering: save what OCI can still tell us (the VM's
+    serial console log, its lifecycle state, CPU/memory metrics for the last hour)
+    before teardown destroys it. Never raises."""
+    import oci
+    parts = [f"controller {kube.ssh.host} stopped answering SSH {when}"]
+    ocid = STATE.get("controller_ocid")
+    if not ocid:
+        parts.append("controller OCID unknown (recorded at preflight) -- no OCI evidence collected")
+        attach_output(None, "controller unreachable -- evidence", "\n".join(parts))
+        return
+    try:
+        vm = request.getfixturevalue("oci_vm")
+    except Exception as e:  # noqa: BLE001
+        parts.append(f"no OCI client ({e})")
+        attach_output(None, "controller unreachable -- evidence", "\n".join(parts))
+        return
+    try:
+        parts.append(f"OCI lifecycle state: {vm.compute_client.get_instance(ocid).data.lifecycle_state}")
+    except Exception as e:  # noqa: BLE001
+        parts.append(f"OCI lifecycle state: could not read ({e})")
+    try:
+        hist = vm.compute_client.capture_console_history(
+            oci.core.models.CaptureConsoleHistoryDetails(instance_id=ocid)).data
+        wait_until(lambda: vm.compute_client.get_console_history(hist.id).data.lifecycle_state == "SUCCEEDED",
+                   180, interval=10, desc="OCI console history captured")
+        content = vm.compute_client.get_console_history_content(hist.id, length=CONSOLE_HISTORY_BYTES).data
+        content = content.decode("utf-8", "replace") if isinstance(content, bytes) else str(content)
+        attach_output(None, "controller serial console (OCI console history)", content)
+        parts.append(f"serial console: attached ({len(content)} chars) -- look for 'Out of memory', "
+                     f"'hung_task', 'soft lockup', 'blocked for more than'")
+    except Exception as e:  # noqa: BLE001
+        parts.append(f"serial console: could not capture ({type(e).__name__}: {e})")
+    try:
+        mon = oci.monitoring.MonitoringClient(getattr(vm, "_oci_config", None) or oci.config.from_file())
+        end = datetime.datetime.now(datetime.timezone.utc)
+        for metric in ("CpuUtilization", "MemoryUtilization", "NetworksBytesIn"):
+            data = mon.summarize_metrics_data(
+                compartment_id=vm.profile.compartment_id,
+                summarize_metrics_data_details=oci.monitoring.models.SummarizeMetricsDataDetails(
+                    namespace="oci_computeagent", query=f'{metric}[1m]{{resourceId = "{ocid}"}}.mean()',
+                    start_time=end - datetime.timedelta(hours=1), end_time=end)).data
+            points = [f"{p.timestamp:%H:%M} {p.value:.1f}" for d in data for p in d.aggregated_datapoints][-20:]
+            parts.append(f"{metric} (last 20 min): " + (", ".join(points) or "no data"))
+    except Exception as e:  # noqa: BLE001
+        parts.append(f"OCI metrics: could not read ({type(e).__name__}: {e})")
+    attach_output(None, "controller unreachable -- evidence", "\n".join(parts))
+    print("[regression] " + "\n[regression] ".join(parts))
+
+
+def _check_controller(request, kube: "Kube", test: str):
+    """After a failed test: is the controller itself gone? If so, record it once,
+    capture evidence, and (optionally) keep the VM for debugging. Later tests skip."""
+    if STATE.get("controller_down") or _controller_alive(kube):
+        return
+    STATE["controller_down"] = f"controller {kube.ssh.host} unreachable since {test} ({time.strftime('%H:%M:%S')})"
+    print(f"[regression] !!! {STATE['controller_down']} -- skipping the remaining tests")
+    _capture_controller_evidence(request, kube, f"during {test}")
+    if os.environ.get("SHC_KEEP_DEAD_CONTROLLER", "").strip().lower() in ("1", "true", "yes"):
+        request.session._keep_vm = True   # conftest's ssh_client teardown then skips DNS delete + terraform destroy
+        print(f"[regression] SHC_KEEP_DEAD_CONTROLLER: controller VM kept for debugging -- destroy it by hand")
 
 
 def _joined_node_by_name(name: str) -> Optional[dict]:
@@ -1462,6 +1643,9 @@ def _disruption_guard(request, kube, _test_logging):
     elif prefix in GATED_TESTS:
         last = STATE.get("last_disruptive")
         culprit = f"after {last}" if last else "before the first disruptive test"
+        if not _controller_alive(kube):
+            _check_controller(request, kube, f"before {test}")
+            pytest.skip(STATE.get("controller_down") or "controller unreachable")
         node_probs, bad = wait_cluster_health(kube, GATE_NODE_SETTLE_TIMEOUT, GATE_POD_SETTLE_TIMEOUT, test)
         if node_probs:
             pytest.skip(f"cluster left unhealthy {culprit} -- not running {test} on a broken cluster: "
@@ -1478,7 +1662,9 @@ def _disruption_guard(request, kube, _test_logging):
         rep = getattr(request.node, "rep_call", None)
         t = STATE.get("last_target")
         if rep is not None and rep.failed and t is not None:
-            _rescue_or_quarantine(kube, t, test)
+            _check_controller(request, kube, test)
+            if not STATE.get("controller_down"):   # rescuing a node needs a working controller
+                _rescue_or_quarantine(kube, t, test)
     kube.baseline = {}
 
 
@@ -1655,38 +1841,63 @@ def _teardown_joined_node(request, kube: Kube, node: dict):
     """Leave the controller exactly as found: drain, remove any etcd member this
     suite added (even after a half-finished join), terminate, delete the Node."""
     import oci
-    if not node.get("instance_id"):
+    if not node.get("instance_id") or node.get("torn_down"):
         return
-    node["torn_down"] = True   # conftest's prefetch finalizer must not touch it again
     role, vm = node["role"], node["vm"]
     name = STATE.get(f"{role}_node")
     if name and request.config.getoption("--keep-vm"):
+        node["torn_down"] = True   # kept on purpose: the session finalizer must not terminate it either
         print(f"[regression] --keep-vm: leaving {role} {name} ({node['public_ip']}) joined")
         return
+
+    # 1) Cluster side (needs the controller) -- best effort. A dead controller must
+    #    never stop step 2: build #5 leaked both join VMs exactly that way.
+    if STATE.get("controller_down"):
+        print(f"[regression] controller unreachable -- skipping drain/etcd cleanup for {role}, terminating the VM")
+    else:
+        try:
+            if name and kube.node_exists(name):
+                kube.k(f"drain {name} --ignore-daemonsets --delete-emptydir-data --force --timeout=300s", timeout=360)
+            if role == "master":
+                removed = _remove_etcd_members(kube, name, node.get("private_ips") or set())
+                if removed:
+                    print(f"[regression] teardown removed etcd member(s): {removed}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[regression] WARNING: {role} cluster-side cleanup incomplete ({e}) -- check "
+                  f"`kubectl get nodes` / `etcdctl member list` on the controller; terminating the VM anyway")
+
+    # 2) The VM -- ALWAYS, independent of the controller.
+    volume_ids = []
     try:
-        if name and kube.node_exists(name):
-            kube.k(f"drain {name} --ignore-daemonsets --delete-emptydir-data --force --timeout=300s", timeout=360)
-        if role == "master":
-            removed = _remove_etcd_members(kube, name, node.get("private_ips") or set())
-            if removed:
-                print(f"[regression] teardown removed etcd member(s): {removed}")
         attachments = oci.pagination.list_call_get_all_results(
             vm.compute_client.list_volume_attachments,
             compartment_id=vm.profile.compartment_id, instance_id=node["instance_id"],
         ).data
         volume_ids = [a.volume_id for a in attachments if a.lifecycle_state in ("ATTACHING", "ATTACHED")]
+    except Exception as e:  # noqa: BLE001
+        print(f"[regression] WARNING: could not list volumes of {node['instance_id']} ({e})")
+    try:
         vm.terminate_instance(node["instance_id"], wait=True)
-        if name and kube.node_exists(name):
-            kube.k(f"delete node {name}")
-        for vol in volume_ids:
-            try:
-                wait_until(lambda: vm.blockstorage_client.delete_volume(vol) or True, 300, interval=20,
-                           desc=f"delete data volume {vol}")
-            except TimeoutError as e:
-                print(f"[regression] WARNING: {e} -- delete it manually")
-    except Exception as e:  # noqa: BLE001 -- never mask the real test result
-        print(f"[regression] WARNING: {role} teardown incomplete ({e}) -- check OCI instance "
-              f"{node['instance_id']} and `etcdctl member list` on the controller")
+        node["torn_down"] = True   # only now: otherwise conftest's session finalizer retries the terminate
+        print(f"[regression] {role} VM {node['instance_id']} terminated")
+    except Exception as e:  # noqa: BLE001
+        print(f"[regression] ERROR: {role} VM NOT terminated ({e}) -- the session finalizer retries; "
+              f"if it is still there afterwards, terminate {node['instance_id']} in OCI")
+        return
+
+    # 3) Leftovers -- best effort.
+    if name and not STATE.get("controller_down"):
+        try:
+            if kube.node_exists(name):
+                kube.k(f"delete node {name}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[regression] WARNING: could not delete Node {name} ({e})")
+    for vol in volume_ids:
+        try:
+            wait_until(lambda: vm.blockstorage_client.delete_volume(vol) or True, 300, interval=20,
+                       desc=f"delete data volume {vol}")
+        except TimeoutError as e:
+            print(f"[regression] WARNING: {e} -- delete it manually")
 
 
 def _join_node(kube: Kube, node: dict, pri_ip: str, extras) -> str:
@@ -2157,6 +2368,20 @@ class TestControllerRegression:
             print(f"[regression] victim memory volume: {vol}")
             shell.run(f"sudo mount -o remount,size={total_kb}k {vol}")   # in case tmpfs got a small default
 
+            def kubelet_available_kb():
+                summary = json.loads(kube.run(f"kubectl get --raw /api/v1/nodes/{t.name}/proxy/stats/summary "
+                                              f"2>/dev/null", 60)[0])
+                return int(summary["node"]["memory"]["availableBytes"]) // 1024
+
+            def memory_view():
+                linux = meminfo_kb("MemAvailable")
+                try:
+                    kubelet = kubelet_available_kb()
+                except Exception as e:  # noqa: BLE001 -- fall back to Linux's view
+                    print(f"[regression]   kubelet stats unavailable ({type(e).__name__}) -- using MemAvailable")
+                    kubelet = linux
+                return kubelet, linux
+
             chunks, filled_kb, at_floor_since = 0, 0, None
             deadline = time.time() + 1200
             while time.time() < deadline:
@@ -2164,7 +2389,10 @@ class TestControllerRegression:
                     pressure_seen = True
                 if pressure_seen or victim_evicted():
                     break
-                gap_kb = meminfo_kb("MemAvailable") - floor_kb
+                kubelet_kb, linux_kb = memory_view()
+                # Fill until KUBELET sees less than the floor (below its threshold), but never
+                # let Linux MemAvailable drop under the safety floor.
+                gap_kb = min(kubelet_kb - floor_kb, linux_kb - MEMAVAILABLE_SAFETY_FLOOR_KB)
                 if gap_kb > 8 * 1024:
                     # big strides while far from the floor, 256Mi steps close to it, then
                     # exactly down to the floor (which sits below kubelet's threshold)
@@ -2180,8 +2408,10 @@ class TestControllerRegression:
                         out, rc = "write did not return within 90s (node stalling under memory pressure)", 124
                     assert rc == 0, f"could not fill memory on {t.name} ({vol}/fill-{chunks}): {out.strip()[-300:]}"
                     filled_kb += chunk
+                    kubelet_kb, linux_kb = memory_view()
                     print(f"[regression]   +{chunk // 1024}Mi (total {filled_kb // 1024}Mi) -> "
-                          f"MemAvailable {meminfo_kb('MemAvailable') // 1024}Mi")
+                          f"kubelet memory.available {kubelet_kb // 1024}Mi (threshold {hard}), "
+                          f"Linux MemAvailable {linux_kb // 1024}Mi")
                     at_floor_since = None
                 else:
                     # At the safety floor: give kubelet's 10s eviction loop time, never fill further
@@ -2191,9 +2421,12 @@ class TestControllerRegression:
                 time.sleep(5)
             print(f"[regression] filled {filled_kb // 1024}Mi in {chunks} chunk(s); "
                   f"MemoryPressure observed={pressure_seen}")
+            kubelet_kb, linux_kb = memory_view()
             assert pressure_seen or victim_evicted(), (
-                f"kubelet reported no MemoryPressure with MemAvailable held at the safety floor "
-                f"({floor_kb // 1024}Mi) for 90s -- not filling further on {t.name}")
+                f"kubelet reported no MemoryPressure after 90s at the fill limit on {t.name}: "
+                f"kubelet memory.available={kubelet_kb // 1024}Mi (threshold {hard}, target below "
+                f"{floor_kb // 1024}Mi), Linux MemAvailable={linux_kb // 1024}Mi (safety floor "
+                f"{MEMAVAILABLE_SAFETY_FLOOR_KB // 1024}Mi) -- not filling further")
 
             def evicted_watch():
                 nonlocal pressure_seen
